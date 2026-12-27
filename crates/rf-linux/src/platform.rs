@@ -304,7 +304,7 @@ pub mod apps {
         if let Some(d) = dirs::data_dir() {
             v.push(d);
         }
-        let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         v.extend(sys.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
         v
     }
@@ -527,6 +527,9 @@ pub mod apps {
                 std::env::set_var("XDG_DATA_DIRS", d.join("system"));
             }
             let got = list();
+            // set but empty is the same as not set: the system's own folders
+            unsafe { std::env::set_var("XDG_DATA_DIRS", "") };
+            assert_eq!(data_dirs(), [d.clone(), "/usr/local/share".into(), "/usr/share".into()]);
             unsafe {
                 std::env::remove_var("XDG_DATA_HOME");
                 std::env::remove_var("XDG_DATA_DIRS");
@@ -1305,29 +1308,6 @@ pub mod editors {
     pub fn registered_program(_name: &str, _exe: &str) -> Option<PathBuf> { None }
 }
 
-pub mod elf {
-    use std::path::Path;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind { Unknown, Relocatable, Executable, Shared, Core }
-
-    #[derive(Debug, Clone)]
-    pub struct ElfInfo {
-        pub bits: u8,
-        pub little_endian: bool,
-        pub machine: String,
-        pub kind: Kind,
-        pub os: Option<&'static str>,
-        pub interpreter: Option<String>,
-        pub soname: Option<String>,
-        pub needed: Vec<String>,
-    }
-
-    pub fn is_elf(_path: &Path) -> bool { false }
-    pub fn info(_path: &Path) -> Option<ElfInfo> { None }
-    pub fn parse(_b: &[u8]) -> Option<ElfInfo> { None }
-}
-
 pub mod encoding {
     pub fn legacy_ansi_codepage() -> u32 { 65001 }
     pub fn decode_text(raw: &[u8]) -> String { String::from_utf8_lossy(raw).into_owned() }
@@ -2022,7 +2002,8 @@ pub mod fileops {
     }
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         // (the dot stays with the extension)
-        let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+        // (a name that only begins with one, ".gitignore", has none: the second is ".gitignore (2)", as copying names it)
+        let (stem, ext) = name.split_at(name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()));
         let p = unique_name(dir, stem, ext);
         // (never an existing file, whatever took the name meanwhile)
         std::fs::File::create_new(&p)?;
@@ -2052,6 +2033,8 @@ pub mod fileops {
             assert_eq!(super::new_folder(&d, "New folder").unwrap(), d.join("New folder (2)"));
             assert_eq!(super::new_text_file(&d, "a.b.txt").unwrap(), d.join("a.b.txt"));
             assert_eq!(super::new_text_file(&d, "a.b.txt").unwrap(), d.join("a.b (2).txt"));
+            assert_eq!(super::new_text_file(&d, ".gitignore").unwrap(), d.join(".gitignore"));
+            assert_eq!(super::new_text_file(&d, ".gitignore").unwrap(), d.join(".gitignore (2)"));
             let _ = std::fs::remove_dir_all(&d);
         }
 
@@ -4638,20 +4621,52 @@ pub mod openrules {
     pub fn set(rules: Vec<OpenRule>) { *store().write() = Arc::new(rules); }
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
-    pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
+    /// The programs of the user's list for this file's type (Settings > File types), in their order.
+    pub fn programs_for(path: &Path) -> Vec<String> {
+        match rf_core::openrules::ext_of(path) {
+            Some(ext) => rf_core::openrules::programs_for(&rules(), &ext).to_vec(),
+            None => Vec::new(),
+        }
+    }
     pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
             let _ = open(&f);
         }
     }
 
+    /// How a file was opened.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Opened { Default, With(String) }
+    pub enum Opened {
+        /// The desktop's default for the type.
+        Default,
+        /// The user's program for the type.
+        With(String),
+        /// The user's program could not be started (moved, removed): the desktop's default opened the file instead.
+        Fallback { program: String, error: String },
+    }
 
-    pub fn default_for(_path: &Path, _rules: &[OpenRule], _is_dir: impl Fn(&Path) -> bool) -> Option<String> { None }
+    /// What a double click on this file opens it with: the user's program, or `None` for the desktop's default. A folder is never a
+    /// rule's (a folder can be called "notes.js").
+    pub fn default_for(path: &Path, rules: &[OpenRule], is_dir: impl Fn(&Path) -> bool) -> Option<String> {
+        let ext = rf_core::openrules::ext_of(path)?;
+        let program = rf_core::openrules::default_program(rules, &ext)?;
+        (!is_dir(path)).then(|| program.to_string())
+    }
+    /// Opens a file as a double click does: with the user's program for its type when there is one, else with the desktop's
+    /// default. A program that cannot be started does not leave the file unopened: the default is used and the answer says so.
     pub fn open(path: &Path) -> anyhow::Result<Opened> {
-        crate::shell::open(path)?;
-        Ok(Opened::Default)
+        let Some(program) = default_for(path, &rules(), |p| p.is_dir()) else {
+            crate::shell::open(path)?;
+            return Ok(Opened::Default);
+        };
+        match open_in(&program, path) {
+            Ok(()) => Ok(Opened::With(program)),
+            Err(e) => {
+                log::warn!("open {path:?} with {program}: {e:#}. The desktop's default is used instead");
+                crate::shell::open(path)?;
+                Ok(Opened::Fallback { program, error: format!("{e:#}") })
+            }
+        }
     }
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
@@ -4663,6 +4678,43 @@ pub mod openrules {
         let file = file.to_path_buf();
         std::thread::spawn(move || crate::recent::note(&file));
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
+            OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, only_these: false }
+        }
+
+        #[test]
+        fn a_double_click_goes_to_the_first_program_of_the_list() {
+            let rules = vec![rule(&["md", "txt"], &["/usr/bin/nvim", "/usr/bin/kate"], true)];
+            let file = |_: &Path| false;
+            assert_eq!(default_for(Path::new("/h/Notes.MD"), &rules, file), Some("/usr/bin/nvim".into()));
+            assert_eq!(default_for(Path::new("/h/a.txt"), &rules, file), Some("/usr/bin/nvim".into()));
+            assert_eq!(default_for(Path::new("/h/a.png"), &rules, file), None, "a type without a list stays the desktop's");
+            assert_eq!(default_for(Path::new("/h/README"), &rules, file), None, "no extension, no rule");
+        }
+
+        #[test]
+        fn a_list_that_leaves_the_double_click_alone_is_only_in_the_menu() {
+            let rules = vec![rule(&["md"], &["/usr/bin/kate"], false)];
+            assert_eq!(default_for(Path::new("/h/a.md"), &rules, |_| false), None);
+        }
+
+        #[test]
+        fn a_folder_called_like_a_file_is_not_opened_by_a_rule() {
+            let rules = vec![rule(&["js"], &["/usr/bin/nvim"], true)];
+            assert_eq!(default_for(Path::new("/h/notes.js"), &rules, |_| true), None);
+        }
+
+        #[test]
+        fn a_program_that_is_not_there_is_reported() {
+            // a program that does not exist is reported, not silently ignored (the caller then falls back to the default)
+            assert!(open_in("/nonexistent/rustyfiles-test-program", Path::new("/tmp/a.md")).is_err());
+        }
     }
 }
 

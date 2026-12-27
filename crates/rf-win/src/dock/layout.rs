@@ -81,8 +81,8 @@ static EDGE_GAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// The chosen distance of the islands from the edge the dock stands at, logical px (issue 4359): `MARGIN_BOTTOM` unless chosen.
 /// At 0 the glass stands flush with the screen edge, so a pointer thrown to the very edge lands on the dock.
 pub fn margin_bottom() -> f32 { f32::from_bits(EDGE_GAP_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
-/// Sets that distance (logical px, 0 to 16).
-pub fn set_edge_gap(g: f32) { EDGE_GAP_BITS.store(g.clamp(0.0, 16.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
+/// Sets that distance (logical px, 0 to 64).
+pub fn set_edge_gap(g: f32) { EDGE_GAP_BITS.store(g.clamp(0.0, 64.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
 /// Distance of the left and the right island from the work area's left and right edge, logical px.
 pub const MARGIN_SIDE: f32 = 12.0;
 /// The least gap kept between two neighbouring islands, logical px (the middle island gives way when the screen is too narrow).

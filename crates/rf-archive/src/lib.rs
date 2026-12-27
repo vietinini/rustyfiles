@@ -929,7 +929,9 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                 anyhow::ensure!(out.len() < LIST_TAR_MAX, crate::tr::tr("Tar arşivinde çok fazla girdi var"));
                 let h = e.header();
                 let t = h.entry_type();
-                if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse()) {
+                // (symbolic links as a ZIP lists them: the extraction makes them, so the list says they are there)
+                let link = if t.is_symlink() { e.link_name_bytes().map(|to| to.len() as u64) } else { None };
+                if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || link.is_some()) {
                     continue;
                 }
                 // `tar -cf a.tar ./a.log` stores "./a.log" (and a bare "./" root entry): without the "./" the view
@@ -944,12 +946,12 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                     i,
                     ArchiveEntry {
                         path: name.to_string(),
-                        size: if t.is_dir() { 0 } else { e.size() },
+                        size: if t.is_dir() { 0 } else { link.unwrap_or_else(|| e.size()) },
                         packed: 0,
                         is_dir: t.is_dir(),
                         modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
                         encrypted: false,
-                        is_link: false,
+                        is_link: link.is_some(),
                     },
                 ));
             }
@@ -1156,17 +1158,18 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>, mode: Option<u32>) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>, mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) || !self.collision.admits(rel, true, order) {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
-        // (a folder that is there already keeps its permissions)
-        let new = mode.is_some() && fs::symlink_metadata(&target).is_err();
+        // (a folder that is there already keeps its permissions and its date; Windows sets neither, so it does not look at every folder)
+        let new = cfg!(not(windows)) && (mode.is_some() || mtime.is_some()) && fs::symlink_metadata(&target).is_err();
         quarantine::create_dir_all(&self.mark, &target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
         if new && let Ok(made) = File::open(&target) {
             links::set_mode(&made, mode);
+            self.links.folder(target, mtime);
         }
         self.stats.dirs += 1;
         self.emit(display, false);
@@ -1823,7 +1826,7 @@ fn extract_zip(
             let size = f.size();
             ex.link(&rel, &name, size, &mut f)
         } else if f.is_dir() {
-            ex.dir(&rel, &name, Some(i), mode)
+            ex.dir(&rel, &name, Some(i), mode, zip_mtime(f.last_modified()))
         } else {
             let mt = zip_mtime(f.last_modified());
             let size = f.size();
@@ -1965,7 +1968,7 @@ fn extract_7z(
             } else if cfg!(not(windows)) && links::is_link(attributes.into()) {
                 ex.link(&rel, &e.name, e.size, r)?;
             } else if e.is_directory {
-                ex.dir(&rel, &e.name, order, mode)?;
+                ex.dir(&rel, &e.name, order, mode, nt_mtime(e))?;
             } else {
                 ex.file(&rel, &e.name, r, e.size, nt_mtime(e), order, mode)?;
             }
@@ -2013,7 +2016,7 @@ fn extract_tar(
             let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
             if t.is_dir() {
                 if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name, None, mode)?;
+                    ex.dir(&rel, &name, None, mode, mt)?;
                 }
             } else if t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -3994,6 +3997,37 @@ mod tests {
         out
     }
 
+    /// Every file written into a folder changes its date: they are set at the end. A folder that was there keeps its own.
+    #[cfg(not(windows))]
+    #[test]
+    fn extracted_folders_have_the_dates_of_the_archive() {
+        let out = tmp("folder-dates");
+        let day = |n: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000 + n * 86_400);
+        let folders = ["p", "p/a", "p/a/b", "p/empty"];
+        fs::create_dir_all(out.join("p/a/b")).unwrap();
+        fs::create_dir_all(out.join("p/empty")).unwrap();
+        for f in ["p/x.txt", "p/a/y.txt", "p/a/b/z.txt"] {
+            fs::write(out.join(f), f).unwrap();
+        }
+        let date = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        for (n, f) in folders.iter().enumerate() {
+            File::open(out.join(f)).unwrap().set_modified(day(n as u64)).unwrap();
+        }
+        for (format, pw) in [(Format::Tar, None), (Format::Zip, None), (Format::Zip, Some("pw")), (Format::SevenZ, None), (Format::SevenZ, Some("pw"))] {
+            let password = pw.map(String::from);
+            let arch = out.join(format!("{}.{}", pw.unwrap_or("open"), format.extension()));
+            compress_with(&[out.join("p")], &arch, format, 5, &CompressOptions { password: password.clone(), ..Default::default() }, &mut |_| {}, &|| false).unwrap();
+            let opts = Options { password: password.map(Into::into), ..Default::default() };
+            let to = out.join(format!("to-{}-{}", format.extension(), pw.unwrap_or("open")));
+            fs::create_dir_all(to.join("p/empty")).unwrap();
+            let before = date(&to.join("p/empty"));
+            extract_with(&arch, &to, &opts, &mut |_| {}, &|| false).unwrap();
+            assert_eq!([date(&to.join("p/a")), date(&to.join("p/a/b"))], [day(1), day(2)], "{format:?} {pw:?}");
+            assert_eq!(date(&to.join("p/empty")), before, "{format:?} {pw:?}");
+        }
+        let _ = fs::remove_dir_all(&out);
+    }
+
     /// Off Windows a link is packed as a link, never as what it leads to, and a script can still be run.
     #[cfg(unix)]
     #[test]
@@ -4287,7 +4321,8 @@ mod tests {
             zw.write_all(b"icerik").unwrap();
             zw.finish().unwrap();
             check_password(&arch, &pw_opts(pw)).unwrap();
-            assert!(check_password(&arch, &pw_opts("yanlış")).is_err());
+            // (the old encryption checks one byte: about one wrong password in 256 gets past it, four of them do not)
+            assert!(["yanlış", "başka", "hiçbiri", "öteki"].iter().any(|w| check_password(&arch, &pw_opts(w)).is_err()));
             let new = out.join("yeni.txt");
             fs::write(&new, b"yeni").unwrap();
             edit::add(&arch, &[new], "", &pw_opts(pw), &mut |_| {}, &|| false).unwrap();
@@ -5002,6 +5037,27 @@ mod tests {
         let out = d.join("çıktı");
         extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::read(out.join("not defteri.txt")).unwrap(), data);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A symbolic link in a tar was extracted but missing from the list, so a file added under its name came in as a second one.
+    #[test]
+    fn a_tar_lists_its_links_as_a_zip_does() {
+        let d = tmp("tarlinks");
+        let arch = d.join("a.tar");
+        let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        tb.append_link(&mut h, "latest", "v2/app").unwrap();
+        tb.into_inner().unwrap();
+        let e = list(&arch).unwrap();
+        assert_eq!(e.iter().map(|e| (e.path.as_str(), e.size, e.is_dir, e.is_link)).collect::<Vec<_>>(), [("latest", 6, false, true)]);
+        fs::write(d.join("latest"), b"a file").unwrap();
+        let st = add(&arch, &[d.join("latest")], "", &Options::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.renamed, 1);
+        let names: Vec<String> = list(&arch).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(names, ["latest", "latest (2)"]);
         let _ = fs::remove_dir_all(&d);
     }
 

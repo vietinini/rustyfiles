@@ -281,6 +281,16 @@ fn dock_rows() -> Vec<Entry> {
             Control::Switch(|s| s.dock_secondary_extras, |s, v| s.dock_secondary_extras = v),
         ),
         e(
+            "dock-home-monitor",
+            "dock_home_monitor",
+            Dock,
+            dock,
+            L::Monitor,
+            t!("Dock'un ana ekranı"),
+            Some(t!("Dock'un tam özellikli ana dock'unun duracağı ekranı seçin. Otomatik, Windows'un ana ekranını kullanır. Başka bir ekran seçilirse ana dock (hava durumu, tepsi simgeleri, ağ ve ses düğmeleri) o ekranda olur; Windows'un ana ekranına ikincil dock gelir. Seçilen ekran yoksa ana ekran kullanılır. Değişiklik dock'u yeniden başlatır.")),
+            Control::Pick(dock_home_monitor_of, set_dock_home_monitor, dock_home_monitor_choices),
+        ),
+        e(
             "dock-apps-where",
             "dock_apps_where",
             Dock,
@@ -2273,7 +2283,57 @@ fn set_position(s: &mut Settings, v: u8) {
 }
 
 fn edge_gap_choices() -> Vec<(u8, String)> {
-    vec![(0, t!("Kenara bitişik").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into())]
+    vec![(0, t!("Kenara bitişik").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into()), (24, "24 px".into()), (32, "32 px".into()), (48, "48 px".into()), (64, "64 px".into())]
+}
+
+/// The chosen home monitor as a pick index (0 is automatic, then the monitors in `monitors::order`): a chosen monitor
+/// that is not there (unplugged, or a hand-edited file) reads as automatic here, and the setting itself is kept.
+#[cfg(windows)]
+fn dock_home_monitor_of(s: &Settings) -> u8 {
+    if s.dock_home_monitor.is_empty() {
+        return 0;
+    }
+    rf_win::dock::monitors::displays().iter().position(|d| d.name == s.dock_home_monitor).map_or(0, |i| (i + 1) as u8)
+}
+
+#[cfg(not(windows))]
+fn dock_home_monitor_of(_s: &Settings) -> u8 {
+    0
+}
+
+#[cfg(windows)]
+fn set_dock_home_monitor(s: &mut Settings, v: u8) {
+    if v == 0 {
+        s.dock_home_monitor = String::new();
+        return;
+    }
+    let displays = rf_win::dock::monitors::displays();
+    if let Some(d) = displays.get((v - 1) as usize) {
+        s.dock_home_monitor = d.name.clone();
+    }
+}
+
+#[cfg(not(windows))]
+fn set_dock_home_monitor(s: &mut Settings, v: u8) {
+    if v == 0 {
+        s.dock_home_monitor = String::new();
+    }
+}
+
+fn dock_home_monitor_choices() -> Vec<(u8, String)> {
+    let mut v: Vec<(u8, String)> = vec![(0, t!("Otomatik").into())];
+    #[cfg(windows)]
+    for (i, d) in rf_win::dock::monitors::displays().iter().enumerate() {
+        // (the device name's tail is what Windows' display settings call the monitor: DISPLAY2, and the size tells the rest apart)
+        let tail = d.name.rsplit('\\').next().unwrap_or(&d.name);
+        let mut label = format!("{tail} · {}×{}", d.info.rect.width(), d.info.rect.height());
+        if d.primary {
+            label.push_str(" · ");
+            label.push_str(&format!("{}", t!("ana ekran")));
+        }
+        v.push(((i + 1) as u8, label));
+    }
+    v
 }
 
 /// The gap between the dock's icons (issue 3197): 10 is the dock's own.
@@ -2800,7 +2860,7 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_secondary_extras", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
+        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_secondary_extras", "dock_home_monitor", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);

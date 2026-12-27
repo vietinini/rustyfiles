@@ -127,10 +127,26 @@ pub fn watch_ticks(switch_on: bool, have_secondary: bool, displays: &[Display]) 
 
 /// The secondary docks that should exist: every monitor that is not the primary one, in the order given, when the switch is on.
 pub fn wanted(switch_on: bool, displays: &[Display]) -> Vec<&Display> {
+    wanted_home(switch_on, displays, "")
+}
+
+/// The device name of the monitor that holds the home dock: the chosen one (`dock_home_monitor`) while it is in the list,
+/// else the Windows primary monitor's. Empty when the list has neither (a failed read).
+pub fn home_name_of(displays: &[Display], chosen_home: &str) -> String {
+    if !chosen_home.is_empty() && displays.iter().any(|d| d.name == chosen_home) {
+        return chosen_home.to_string();
+    }
+    displays.iter().find(|d| d.primary).map(|d| d.name.clone()).unwrap_or_default()
+}
+
+/// [`wanted`] with a chosen home monitor: every monitor but the home one (the chosen monitor while present, else the primary
+/// one) gets a secondary dock, the Windows primary monitor included while another monitor is home.
+pub fn wanted_home<'a>(switch_on: bool, displays: &'a [Display], chosen_home: &str) -> Vec<&'a Display> {
     if !switch_on {
         return Vec::new();
     }
-    displays.iter().filter(|d| !d.primary).collect()
+    let home = home_name_of(displays, chosen_home);
+    displays.iter().filter(|d| d.name != home).collect()
 }
 
 /// How long to wait before the next try at opening a window of the dock or of the desktop that could not be opened: `attempt` is 0 for
@@ -150,13 +166,19 @@ pub fn reopen_delay_ms(attempt: u32) -> Option<u64> {
 /// and is only placed again; a monitor that became the primary one loses its secondary dock (the home dock moves there, as it always
 /// did when the primary monitor changed).
 pub fn reconcile(current: &[(String, MonitorInfo)], displays: &[Display], switch_on: bool) -> Vec<Change> {
+    reconcile_home(current, displays, switch_on, "")
+}
+
+/// [`reconcile`] with a chosen home monitor (see [`home_name_of`]): the dock on the home monitor is never a secondary one, and
+/// a secondary dock on the Windows primary monitor exists only while another monitor is home.
+pub fn reconcile_home(current: &[(String, MonitorInfo)], displays: &[Display], switch_on: bool, chosen_home: &str) -> Vec<Change> {
     // A list that cannot be trusted (empty, or with no primary monitor: the system could not list them for a moment, as in a display
     // wake, a remote session attaching or a mode switch) says nothing about which monitors are gone. Closing every secondary dock for it
     // and opening them again a tick later would rebuild their windows, task watches and icons for nothing: nothing is changed.
     if switch_on && !usable(displays) {
         return Vec::new();
     }
-    let want = wanted(switch_on, displays);
+    let want = wanted_home(switch_on, displays, chosen_home);
     let mut out: Vec<Change> = current.iter().filter(|(n, _)| !want.iter().any(|d| &d.name == n)).map(|(n, _)| Change::Close(n.clone())).collect();
     for (name, seen) in current {
         if let Some(d) = want.iter().find(|d| &d.name == name)
@@ -397,6 +419,30 @@ mod tests {
         assert!(wanted(false, &[primary(), portrait(), third()]).is_empty(), "the switch off: today's single dock");
         assert_eq!(reconcile(&[], &[primary()], true), vec![]);
         assert_eq!(reconcile(&[], &[primary(), portrait()], false), vec![]);
+    }
+
+    #[test]
+    fn a_chosen_home_monitor_gets_the_home_dock_and_the_primary_one_a_secondary() {
+        let all = [primary(), portrait(), third()];
+        // automatic (empty) and a chosen monitor that is not there: the primary monitor is home, as before
+        for chosen in ["", r"\\.\DISPLAY9"] {
+            assert_eq!(home_name_of(&all, chosen), r"\\.\DISPLAY1", "{chosen}");
+            let names: Vec<&str> = wanted_home(true, &all, chosen).iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(names, [r"\\.\DISPLAY2", r"\\.\DISPLAY3"], "{chosen}");
+        }
+        // the portrait monitor chosen: it is home, and the primary monitor (and the third) get secondary docks
+        assert_eq!(home_name_of(&all, r"\\.\DISPLAY2"), r"\\.\DISPLAY2");
+        let names: Vec<&str> = wanted_home(true, &all, r"\\.\DISPLAY2").iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, [r"\\.\DISPLAY1", r"\\.\DISPLAY3"]);
+        assert_eq!(reconcile_home(&[], &all, true, r"\\.\DISPLAY2"),
+            vec![Change::Open(r"\\.\DISPLAY1".into()), Change::Open(r"\\.\DISPLAY3".into())]);
+        // choosing it while its secondary dock stands: that dock closes (the home dock takes the monitor) and the
+        // primary monitor's secondary dock opens
+        let have = [(r"\\.\DISPLAY2".to_string(), portrait().info), (r"\\.\DISPLAY3".to_string(), third().info)];
+        assert_eq!(reconcile_home(&have, &all, true, r"\\.\DISPLAY2"),
+            vec![Change::Close(r"\\.\DISPLAY2".into()), Change::Open(r"\\.\DISPLAY1".into())]);
+        // the switch off still means no secondary dock at all, whichever monitor is home
+        assert!(wanted_home(false, &all, r"\\.\DISPLAY2").is_empty());
     }
 
     #[test]

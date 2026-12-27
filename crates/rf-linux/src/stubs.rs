@@ -233,6 +233,7 @@ pub mod ctxmenu {
         Items(Vec<PathBuf>),
         One(PathBuf),
         Background(PathBuf),
+        Desktop(PathBuf),
     }
 
     pub fn parse_label(s: &str) -> (String, Option<String>, Option<char>) {
@@ -298,7 +299,7 @@ pub mod default_fm {
 
     fn installed_entry() -> bool {
         let mut roots = vec![dirs::data_dir().unwrap_or_default()];
-        let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         roots.extend(sys.split(':').map(PathBuf::from));
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
     }
@@ -1941,8 +1942,11 @@ pub mod remote {
         if is_sftp(dir_url) { sftp::upload_tree_as(local, dir_url, name) } else { Err(unsupported()) }
     }
     // (as rf-win's remote.rs: an SFTP server tells names apart by case, an FTP server does not)
+    pub fn name_key(dir_url: &str, name: &str) -> String {
+        if is_sftp(dir_url) { name.to_owned() } else { name.to_lowercase() }
+    }
     pub fn same_name(dir_url: &str, a: &str, b: &str) -> bool {
-        if is_sftp(dir_url) { a == b } else { a.to_lowercase() == b.to_lowercase() }
+        name_key(dir_url, a) == name_key(dir_url, b)
     }
     pub fn kept_name(name: &str, is_dir: bool, taken: &dyn Fn(&str) -> bool) -> String {
         let (stem, ext) = match name.rfind('.') {

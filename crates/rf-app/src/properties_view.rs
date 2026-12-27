@@ -703,7 +703,8 @@ impl PropsView {
                         v.label_loaded = d.label.clone();
                         // A placeholder, as an empty box is all but invisible on the card.
                         let label = d.label.clone();
-                        v.label_input = Some(cx.new(|cx| {
+                        // (on Linux the label is only shown: nothing writes it there yet)
+                        v.label_input = (!cfg!(target_os = "linux")).then(|| cx.new(|cx| {
                             let mut i = InputState::new(window, cx).placeholder(t!("Etiket yok"));
                             i.set_value(label, window, cx);
                             i
@@ -1147,6 +1148,7 @@ impl PropsView {
                         }
                         if let Some((from, to)) = renamed {
                             crate::tags::renamed(cx, &[(from.clone(), to.clone())]);
+                            crate::places::pins_follow(cx, &from, Some(&to));
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
                         }
                         items_changed(window.window_handle(), &paths);
@@ -1574,7 +1576,15 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(if cloud_mount {
+        out.push(if d.no_media {
+            card(
+                p,
+                vec![
+                    row(p, t!("Durum"), if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") }.to_string()),
+                    row(p, t!("Kapasite"), if d.total > 0 { bytes(d.total) } else { "—".into() }),
+                ],
+            )
+        } else if cloud_mount {
             card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()])
         } else { card(
             p,
@@ -1601,7 +1611,7 @@ impl PropsView {
                     .into_any_element(),
             ],
         ) });
-        if !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        if !d.no_media && !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))

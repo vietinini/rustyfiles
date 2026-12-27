@@ -3098,9 +3098,9 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
 }
 
 /// How far past a monitor's edge, into the monitor that continues there, still counts as being at that edge for the
-/// auto-hide reveal (device px): a pointer aimed at the edge from the monitor below stops just past the boundary
-/// between the two, never dwelling in this monitor's last 2 px (see [`at_the_edge`]).
-const EDGE_CROSS_PX: i32 = 16;
+/// auto-hide reveal (device px, about half the dock's height): a pointer aimed at the edge from the monitor below
+/// stops just past the boundary between the two, never dwelling in this monitor's last 2 px (see [`at_the_edge`]).
+const EDGE_CROSS_PX: i32 = 32;
 
 /// Whether the pointer at (`x`, `y`) is at this monitor's edge (logical axes, see `edge_axes`/`logical_point` in
 /// `autohide_step`): inside the monitor, its last 2 px; past the edge, only within [`EDGE_CROSS_PX`] of it and only
@@ -4781,8 +4781,8 @@ mod tests {
         assert!(!at_the_edge(100, 1085, top_left, &all));
         // past the edge over the monitor below, within the cross strip: at the edge; deeper into that monitor: not
         assert!(at_the_edge(1200, 1080, top_left, &all));
-        assert!(at_the_edge(1200, 1095, top_left, &all));
-        assert!(!at_the_edge(1200, 1096, top_left, &all));
+        assert!(at_the_edge(1200, 1111, top_left, &all));
+        assert!(!at_the_edge(1200, 1112, top_left, &all));
         assert!(!at_the_edge(1200, 1200, top_left, &all));
         // the same boundary from the right-hand monitor (its bottom is lower, the one below reaches its edge too)
         assert!(at_the_edge(2500, 1200, top_right, &all), "just past its bottom, inside the monitor below");

@@ -167,7 +167,7 @@ impl LeftIsland {
             weather: None,
             condition_room: true,
             weather_gen: 0,
-            reported: if mon.is_home() { plan::left_width(None) } else { plan::left_width_secondary(content.search) },
+            reported: if mon.is_home() || super::host::secondary_extras_on(cx) { plan::left_width(None) } else { plan::left_width_secondary(content.search) },
             button: StartButton::new(),
             t0: Instant::now(),
             pins_n: 0,
@@ -225,7 +225,7 @@ impl LeftIsland {
         }
         let vertical = super::host::vertical(cx);
         let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let show_logo = vertical || self.mon.is_home() || super::host::secondary_extras_on(cx) || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
         let icons = usize::from(show_logo) + usize::from(shown.is_some() && button);
         icons as f32 * (plan::MERGED_ICON - icon)
@@ -238,7 +238,7 @@ impl LeftIsland {
         }
         let vertical = super::host::vertical(cx);
         let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let show_logo = vertical || self.mon.is_home() || super::host::secondary_extras_on(cx) || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
         let base_icon = Self::merged_icon_size(sq_icon);
         let slot_w = if compact { base_icon } else { plan::MERGED_ICON };
@@ -622,13 +622,17 @@ impl LeftIsland {
             let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
             c.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0, PIN, PIN]));
             c
+        } else if self.mon.is_home() || super::host::secondary_extras_on(cx) {
+            let mut c = super::empty::left_controls();
+            c.extend(self.pin_boxes(cx));
+            c
         } else {
-            let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
+            let mut c = super::empty::left_controls_secondary(self.search);
             c.extend(self.pin_boxes(cx));
             c
         };
         // (the Start button takes the whole end of the island, see `render`)
-        let start = vertical || self.mon.is_home() || plan::secondary_logo(plan::shown_search(self.search));
+        let start = vertical || self.mon.is_home() || super::host::secondary_extras_on(cx) || plan::secondary_logo(plan::shown_search(self.search));
         if start && point.0 < plan::SIDE_PAD + plan::LOGO {
             return false;
         }
@@ -662,7 +666,7 @@ impl LeftIsland {
 
     fn auto_length(&self, cx: &App) -> f32 {
         let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
+        plan::left_length(self.mon.is_home() || super::host::secondary_extras_on(cx), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
             + pins_extra(self.pins_n)
     }
 
@@ -986,7 +990,7 @@ impl Render for LeftIsland {
         let edge = super::host::dock_edge(cx);
         let vertical = edge.is_vertical();
         let shown = plan::shown_search(self.search);
-        let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
+        let show_logo = vertical || self.mon.is_home() || super::host::secondary_extras_on(cx) || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
         let compact_thin = merged && self.shared_compact;
         let lead_pad = if merged { plan::MERGED_PAD } else { plan::SIDE_PAD };
@@ -1189,6 +1193,7 @@ impl Render for LeftIsland {
         let accent_rgb = cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent);
         let accent: Hsla = rgb(accent_rgb).into();
         let active_accent = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_active_accent);
+        // (the island's own launchers and, with `dock_pins_left`, the middle island's idle pinned apps stand on every dock, see `apply` in `middle.rs`)
         let launchers = (self.pins_n > 0)
             .then(|| super::host::middle_island_on(self.mon, cx).map(|m| m.read(cx).left_pins(24.0 * k * scale_factor)))
             .flatten()

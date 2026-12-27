@@ -2263,7 +2263,7 @@ fn set_position(s: &mut Settings, v: u8) {
 }
 
 fn edge_gap_choices() -> Vec<(u8, String)> {
-    vec![(0, t!("Kenara bitişik").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into())]
+    vec![(0, t!("Kenara bitişik").into()), (2, "2 px".into()), (4, t!("Varsayılan").into()), (8, "8 px".into()), (12, "12 px".into()), (16, "16 px".into()), (24, "24 px".into()), (32, "32 px".into()), (48, "48 px".into()), (64, "64 px".into())]
 }
 
 /// The gap between the dock's icons (issue 3197): 10 is the dock's own.

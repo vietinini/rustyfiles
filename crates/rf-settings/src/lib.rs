@@ -2582,7 +2582,7 @@ pub struct Settings {
     pub dock_lock_icons: bool,
     /// The islands' corner radius in logical px (0 to 32; issue 463). 24 is the dock's own.
     pub dock_corner_radius: u8,
-    /// The distance of the islands from the edge the dock stands at, in logical px (0 to 16; issue 4359). 4 is the dock's own;
+    /// The distance of the islands from the edge the dock stands at, in logical px (0 to 64; issue 4359). 4 is the dock's own;
     /// 0 stands flush with the screen edge.
     pub dock_edge_gap: u8,
     /// The gap between two icons of the middle island in logical px (issue 3197). 10 is the dock's own, so nothing changes for

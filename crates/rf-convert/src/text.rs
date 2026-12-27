@@ -78,6 +78,13 @@ pub fn text_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<TextForm
     common.unwrap_or_default()
 }
 
+/// The characters of the codes 0x80-0x9F in Windows-1254.
+const HIGH: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}',
+    '\u{2039}', '\u{0152}', '\u{8D}', '\u{8E}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
+    '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{9E}', '\u{0178}',
+];
+
 /// A text file's bytes as text: UTF-8 (with or without its mark), or UTF-16 with its mark. A file whose first byte that is no UTF-8
 /// comes before any UTF-8 letter is read as Windows-1254, the Turkish ANSI page Notepad and Excel used to write.
 pub fn decode_text(bytes: &[u8]) -> String {
@@ -104,11 +111,6 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
     // not UTF-8: the Turkish ANSI page (Windows-1254). Besides the Turkish letters it differs from Latin-1 in 0x80-0x9F: the euro
     // sign, curly quotes and dashes there, not control characters; the seven codes it leaves free stay as they are
-    const HIGH: [char; 32] = [
-        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}',
-        '\u{2039}', '\u{0152}', '\u{8D}', '\u{8E}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
-        '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{9E}', '\u{0178}',
-    ];
     bytes
         .iter()
         .map(|&b| match b {
@@ -268,6 +270,10 @@ fn resolve_links(node: &mut markdown::mdast::Node, addresses: &std::collections:
     }
 }
 
+/// How many levels of lists are indented in plain text. Deeper ones stay at the last: a damaged page can open a list a hundred thousand
+/// times, and with every level indented further its text would be gigabytes.
+const MAX_INDENT: usize = 32;
+
 /// The words of a Markdown tree as plain text: block things on lines of their own, list items with a dash or their number, a link's
 /// address after its words when they differ, a picture as its description.
 fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
@@ -327,7 +333,6 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
         Node::List(list) => {
             let mut n = list.start.unwrap_or(1);
             for item in &list.children {
-                out.push_str(&"  ".repeat(depth));
                 if list.ordered {
                     let _ = write!(out, "{n}. ");
                     n += 1;
@@ -342,9 +347,9 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
                     for c in &li.children {
                         md_plain(c, &mut inner, depth + 1);
                     }
-                    // (a list item's paragraphs are not apart: the item is one line, its own list under it)
+                    // (a list item's paragraphs are not apart; its other lines and its own list are indented under the first line)
                     let inner = inner.replace("\n\n", "\n");
-                    out.push_str(inner.trim_end_matches('\n'));
+                    out.push_str(&inner.trim_end_matches('\n').replace('\n', if depth < MAX_INDENT { "\n  " } else { "\n" }));
                     out.push('\n');
                 } else {
                     md_plain(item, out, depth + 1);
@@ -424,8 +429,8 @@ fn tag_end(s: &str) -> Option<usize> {
 }
 
 /// The words of an HTML page as plain text: what is in `<script>`, `<style>`, `<head>` and comments is left out, block elements
-/// (paragraphs, headings, list items, table rows, `<br>`) end their line, table cells are apart by a tab, the usual character
-/// references are read. Spaces and line ends inside the text count as one space, except inside `<pre>`.
+/// (paragraphs, headings, list items, table rows, `<br>`) end their line, table cells are apart by a tab, a picture is its
+/// description, the usual character references are read. Spaces and line ends inside the text count as one space, except inside `<pre>`.
 fn html_to_plain(html: &str) -> String {
     const BLOCKS: &[&str] = &[
         "p", "div", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "table", "blockquote", "pre", "section", "article",
@@ -511,6 +516,14 @@ fn html_to_plain(html: &str) -> String {
             push_text(&mut out, if closing { "\u{201d}" } else { "\u{201c}" }, pre > 0);
             continue;
         }
+        // (a picture is its description, as in the text of a Markdown file)
+        if name == "img" {
+            if let Some((_, alt)) = crate::doc_read::parse_attrs(&tag[name.len()..]).into_iter().find(|(key, _)| key == "alt") {
+                // (its references are read already: the next reading gives the same text back)
+                push_text(&mut out, &alt.replace('&', "&amp;"), pre > 0);
+            }
+            continue;
+        }
         if name == "pre" {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
         }
@@ -524,6 +537,8 @@ fn html_to_plain(html: &str) -> String {
             if !out.ends_with('\n') && !out.is_empty() {
                 out.push('\n');
             }
+            // (a list inside an item is indented, as in the text of a Markdown file)
+            out.push_str(&"  ".repeat(lists.len().saturating_sub(1).min(MAX_INDENT)));
             match lists.last_mut() {
                 Some(Some(n)) => {
                     out.push_str(&format!("{n}. "));
@@ -576,6 +591,17 @@ const LATIN1_NAMES: [&str; 96] = [
     "yuml",
 ];
 
+/// The character of a reference by number. 128 to 159 are the signs of Windows-1252, as HTML says and browsers show them: old pages
+/// write `&#146;` for an apostrophe and `&#150;` for a dash.
+fn numbered(code: u32) -> Option<char> {
+    match code {
+        0x8E => Some('Ž'),
+        0x9E => Some('ž'),
+        0x80..=0x9F => Some(HIGH[code as usize - 0x80]),
+        _ => char::from_u32(code),
+    }
+}
+
 /// The character references of HTML that pages use: the five of XML, the letters and signs of Latin-1, the other Turkish letters and a
 /// few typographic ones by name, and every one by number. An unknown one stays as written.
 pub(crate) fn decode_entities(s: &str) -> String {
@@ -620,8 +646,8 @@ pub(crate) fn decode_entities(s: &str) -> String {
             "imath" | "inodot" => Some('ı'),
             "Scedil" => Some('Ş'),
             "scedil" => Some('ş'),
-            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32),
-            n if n.starts_with('#') => n[1..].parse::<u32>().ok().and_then(char::from_u32),
+            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16).ok().and_then(numbered),
+            n if n.starts_with('#') => n[1..].parse::<u32>().ok().and_then(numbered),
             n => LATIN1_NAMES.iter().zip('\u{a0}'..).find(|(known, _)| **known == n).map(|(_, c)| c),
         };
         if name == "shy" {
@@ -647,6 +673,13 @@ pub(crate) fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_windows_numbers_of_a_page_are_its_quotes_and_dashes() {
+        assert_eq!(decode_entities("it&#146;s &#147;so&#148; &#150; 5 &#128; &#x99; &#142;&#158;"), "it’s “so” – 5 € ™ Žž");
+        assert_eq!(decode_entities("&#127;&#129;&#160;&#8217;"), "\u{7f}\u{81}\u{a0}’", "the others stay what they are");
+        assert_eq!(convert_text("<p>1999&#150;2004, it&#146;s old</p>", TextFormat::Html, TextFormat::Txt, "").unwrap(), "1999–2004, it’s old\n");
+    }
 
     #[test]
     fn letters_written_by_name_are_read() {
@@ -680,7 +713,24 @@ mod tests {
     #[test]
     fn a_numbered_list_of_a_page_has_its_numbers_in_text() {
         assert_eq!(html_to_plain("<ol><li>a</li><li><p>b</p></li></ol>"), "1. a\n2. b\n");
-        assert_eq!(html_to_plain("<ol class=x start=\"4\"><li>a<ul><li>dot</ul><li>b</ol><ul><li>c</ul>"), "4. a\n- dot\n\n5. b\n\n- c\n");
+        assert_eq!(html_to_plain("<ol class=x start=\"4\"><li>a<ul><li>dot</ul><li>b</ol><ul><li>c</ul>"), "4. a\n  - dot\n\n5. b\n\n- c\n");
+    }
+
+    #[test]
+    fn what_belongs_to_a_list_item_is_indented_under_it() {
+        assert_eq!(html_to_plain("<ul><li>a<ul><li>b<ol><li>c</ol></ul></ul><p>d</p>"), "- a\n  - b\n    1. c\n\nd\n");
+        let text = |md: &str| convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
+        assert_eq!(text("1. a\n   - b\n     more\n2. c\n\n   para\n\nend\n"), "1. a\n  - b\n    more\n2. c\n  para\n\nend\n");
+        assert_eq!(text("- x\n\n  ```\n  if y:\n      z\n  ```\n- w\n"), "- x\n  if y:\n      z\n- w\n");
+    }
+
+    #[test]
+    fn a_page_of_endless_lists_does_not_grow_without_end() {
+        let text = html_to_plain(&"<ul><li>a".repeat(20_000));
+        assert!(text.len() < 20_000 * 70, "{}", text.len());
+        assert!(text.ends_with(&format!("\n{}- a\n", "  ".repeat(MAX_INDENT))));
+        let text = convert_text(&format!("{}a", "- ".repeat(60)), TextFormat::Md, TextFormat::Txt, "").unwrap();
+        assert!(text.lines().all(|l| l.len() <= 2 * MAX_INDENT + 130), "{text}");
     }
 
     #[test]
@@ -759,6 +809,14 @@ mod tests {
         // a README's HTML heading gives its words
         let readme = "<p align=\"center\">\n  <b>A file manager.</b><br>\n  Written in Rust.\n</p>\n\nText.\n";
         assert_eq!(convert_text(readme, TextFormat::Md, TextFormat::Txt, "").unwrap(), "A file manager.\nWritten in Rust.\n\nText.\n");
+    }
+
+    #[test]
+    fn a_picture_of_a_page_leaves_its_description_in_text() {
+        assert_eq!(html_to_plain("<p>See <img src=a.png alt=\"the red &amp; blue > plan\"/> here</p>"), "See the red & blue > plan here\n");
+        assert_eq!(html_to_plain("<IMG ALT='&amp;lt;'><img src=dot.gif alt=\"\"><img src=b.png>"), "&lt;\n");
+        assert_eq!(html_to_plain("<ul><li><img alt=one><li><p><img alt=two></p></ul>"), "- one\n- two\n");
+        assert_eq!(html_to_plain("<noscript><img alt=hidden></noscript>x"), "x\n");
     }
 
     #[test]

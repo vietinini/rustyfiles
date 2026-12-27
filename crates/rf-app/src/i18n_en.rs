@@ -1148,6 +1148,7 @@ pub const EN: &[(&str, &str)] = &[
     ("(konu yok)", "(no subject)"),
     ("Kimden", "From"),
     ("Kime", "To"),
+    ("Bilgi (Cc)", "Cc"),
     ("Tarih", "Date"),
     ("İlk 256 KB gösteriliyor", "Showing the first 256 KB"),
     ("Ofset", "Offset"),
@@ -3755,6 +3756,8 @@ pub const EN: &[(&str, &str)] = &[
     ("dosya adı yok", "no file name"),
     ("FTP listeleme: {error}", "FTP listing: {error}"),
     ("FTP yükleme: {error}", "FTP upload: {error}"),
+    ("Yükleme tamamlanamadı. Bir bağlantı atlandı ({path})", "Upload incomplete. A link was skipped ({path})"),
+    ("Yükleme tamamlanamadı. {count} bağlantı atlandı, ilki {path}", "Upload incomplete. Skipped {count} links, starting with {path}"),
     ("git config çıktısı anlaşılamadı", "couldn't understand the output of git config"),
     ("Depo ayarlarındaki bir süzgeç güvenle kapatılamıyor: {name}", "A filter in the repository settings can't be switched off safely: {name}"),
     ("git config başarısız: {error}", "git config failed: {error}"),
@@ -4534,6 +4537,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Artık kendiliğinden yeniden denenmiyor: yalnızca Yenile yeniden dener.", "It is no longer tried again by itself: only Refresh tries again."),
     // A portable copy is not made the default file manager (issue 6401)
     ("Bu taşınabilir bir kopya: klasörü taşınır ya da silinirse Windows klasörleri açamaz.", "This is a portable copy: if its folder is moved or deleted, Windows can no longer open folders."),
+    ("Bağlanmamış", "Not mounted"),
 ];
 
 

@@ -814,6 +814,7 @@ pub mod keys {
     pub fn ctrl_down() -> bool { false }
     pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
+    pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
     pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
@@ -1453,11 +1454,7 @@ pub mod taskbar_autohide {
 }
 pub mod taskbar_hide {}
 
-pub mod taskbar_progress {
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum State { None, Busy, Normal(f32), Paused(f32), Error(f32) }
-    pub fn set(_hwnd: isize, _state: State) {}
-}
+pub use crate::dbus::taskbar_progress;
 
 pub mod tasklist {}
 pub mod toasts {}

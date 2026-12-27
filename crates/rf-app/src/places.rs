@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use rf_ui::IconName as L;
 use gpui::*;
+use rf_core::Location;
 use rf_win::{Drive, DriveKind, KnownFolder};
 
 /// The pictures a folder of the Drives section can have instead of the folder's (issue 408): key, picture, name.
@@ -742,6 +743,23 @@ mod google_drive_tests {
     }
 }
 
+/// The folders of Dropbox's `info.json`, the private account's first: `{"personal": {"path": "C:\\Users\\me\\Dropbox", ...}, ...}`.
+fn dropbox_folders(info: &str) -> Vec<PathBuf> {
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(info) else { return Vec::new() };
+    ["personal", "business"].iter().filter_map(|account| info[account]["path"].as_str()).map(PathBuf::from).collect()
+}
+
+#[cfg(test)]
+mod dropbox_tests {
+    #[test]
+    fn the_folders_of_both_accounts_are_read_with_any_letters() {
+        let info = r#"{"business": {"path": "D:\\Dropbox (Acme)", "host": 2}, "personal":{"path":"C:\\Users\\Ka\u011fan\\Dropbox","host":1}}"#;
+        assert_eq!(super::dropbox_folders(info), [std::path::PathBuf::from("C:\\Users\\Kağan\\Dropbox"), "D:\\Dropbox (Acme)".into()]);
+        assert_eq!(super::dropbox_folders(r#"{"personal": {"path": "/home/me/Dropbox"}}"#), [std::path::PathBuf::from("/home/me/Dropbox")]);
+        assert!(super::dropbox_folders("{").is_empty() && super::dropbox_folders("{}").is_empty());
+    }
+}
+
 /// Cloud folders (OneDrive, Dropbox, iCloud, Google Drive) and WSL distributions.
 fn load_cloud_and_wsl() -> Vec<Pinned> {
     let mut out = Vec::new();
@@ -773,15 +791,13 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         add("iCloud Drive".into(), home.join("iCloudDrive"), L::Cloud, None);
         add("Dropbox".into(), home.join("Dropbox"), L::Cloud, None);
     }
-    if let Some(local) = dirs::data_local_dir() {
-        // Dropbox records its real location in info.json
-        if let Ok(t) = std::fs::read_to_string(local.join("Dropbox").join("info.json")) {
-            if let Some(i) = t.find("\"path\": \"") {
-                let rest = &t[i + 9..];
-                if let Some(j) = rest.find('"') {
-                    add("Dropbox".into(), PathBuf::from(rest[..j].replace("\\\\", "\\")), L::Cloud, None);
-                }
-            }
+    // Dropbox records its real location in info.json (in `~/.dropbox` on Linux and macOS)
+    let info = if cfg!(windows) { dirs::data_local_dir().map(|d| d.join("Dropbox")) } else { dirs::home_dir().map(|d| d.join(".dropbox")) };
+    if let Some(t) = info.and_then(|d| std::fs::read_to_string(d.join("info.json")).ok()) {
+        for path in dropbox_folders(&t) {
+            // (with a private and a work account the folders are "Dropbox (Personal)" and "Dropbox (Company)")
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| n.starts_with("Dropbox"));
+            add(name.unwrap_or_else(|| "Dropbox".into()), path, L::Cloud, None);
         }
     }
     // (issue 3259: only G: and H: were looked at, so a folder on D:, or a virtual drive with another letter, was never listed)
@@ -862,6 +878,17 @@ pub struct Places {
 }
 
 impl Places {
+    /// The place a search with this `root` was started from ([`Location::searched`]), a library under the name the shell has for it.
+    pub fn searched(&self, root: PathBuf) -> Location {
+        match Location::searched(root) {
+            Location::Library { file, name } => {
+                let name = self.libraries.iter().find(|l| l.file == file).map_or(name, |l| l.name.clone());
+                Location::Library { file, name }
+            }
+            other => other,
+        }
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         // A window of an app already running starts with the lists its last reading found, and reads them again behind: the sidebar
         // of a new window filled in a frame after the list, and that window was still changing ~25 ms after its rows were there
@@ -1377,15 +1404,21 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
     if !pins.iter().any(touched) {
         return None;
     }
-    Some(
-        pins.iter()
-            .filter_map(|p| match (p.strip_prefix(from), to) {
-                (Ok(_), None) => None,
-                (Ok(rest), Some(to)) => Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) }),
-                (Err(_), _) => Some(p.clone()),
-            })
-            .collect(),
-    )
+    let mut after = Vec::with_capacity(pins.len());
+    for p in pins {
+        match (p.strip_prefix(from), to) {
+            (Ok(_), None) => {}
+            (Ok(rest), Some(to)) => {
+                let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                // (a folder merged into one that is pinned too: one pin is enough)
+                if !pins.iter().any(|q| *q == new && !touched(q)) {
+                    after.push(new);
+                }
+            }
+            (Err(_), _) => after.push(p.clone()),
+        }
+    }
+    Some(after)
 }
 
 /// The custom name to save for a pin: typing its shown default name again (or blank) clears it so it goes on following the folder.
@@ -1465,7 +1498,12 @@ fn moved_known<K: PartialEq>(
 
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
 /// stay as they are).
+///
+/// What is remembered of the folder's look goes along too.
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
+    if let Some(to) = to {
+        crate::layouts::follow(cx, &[(from.to_path_buf(), to.to_path_buf())]);
+    }
     addresses_follow(cx, from, to);
     follow_path(cx, from, to);
 }
@@ -1479,19 +1517,144 @@ pub fn addresses_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::p
     }
 }
 
+/// A list of pinned folders in the settings: the project it belongs to (`None`: outside the projects) and its group there
+/// (`None`: the pins themselves).
+type PinList = (Option<String>, Option<String>);
+
+/// Every list of pinned folders in the settings, those of the projects that are not open included.
+fn pin_lists(s: &mut crate::settings::Settings) -> Vec<(PinList, &mut Vec<PathBuf>)> {
+    let open = s.project_open.clone();
+    let mut sets = vec![(open.clone(), s.pinned.as_mut(), &mut s.sidebar_groups)];
+    if open.is_some() {
+        sets.push((None, s.projects_outside_pinned.as_mut(), &mut s.projects_outside_groups));
+    }
+    // (what the open project had when it was opened is not looked at: its folders are in `pinned` now)
+    sets.extend(s.projects.iter_mut().filter(|p| Some(&p.name) != open.as_ref()).map(|p| (Some(p.name.clone()), Some(&mut p.pinned), &mut p.groups)));
+    let mut lists = Vec::new();
+    for (project, pins, groups) in sets {
+        lists.extend(pins.map(|pins| ((project.clone(), None), pins)));
+        lists.extend(groups.iter_mut().map(|g| ((project.clone(), Some(g.name.clone())), &mut g.folders)));
+    }
+    lists
+}
+
+/// The pins on a deleted folder and inside it, with their places in their lists and the names given to them.
+struct DroppedPins {
+    folder: PathBuf,
+    pins: Vec<(PinList, usize, PathBuf)>,
+    names: Vec<(PathBuf, String)>,
+}
+
+/// The pins that went with the folders deleted since the start, for an Undo of the delete (which is not kept longer either).
+static DROPPED: parking_lot::Mutex<Vec<DroppedPins>> = parking_lot::Mutex::new(Vec::new());
+
+/// The pins of `folders`, which are being deleted, leave the sidebar; [`pins_return`] brings them back.
+pub fn pins_drop(cx: &mut App, folders: &[PathBuf]) {
+    for folder in folders {
+        let dropped = dropped_pins(&mut cx.global::<crate::settings::Settings>().clone(), folder);
+        pins_follow(cx, folder, None);
+        if let Some(dropped) = dropped {
+            let mut all = DROPPED.lock();
+            all.retain(|d| d.folder != *folder);
+            all.push(dropped);
+        }
+    }
+}
+
+/// The pins of `folders`, whose delete was undone, come back to where they were.
+pub fn pins_return(cx: &mut App, folders: &[PathBuf]) {
+    let back: Vec<DroppedPins> = DROPPED.lock().extract_if(.., |d| folders.contains(&d.folder)).collect();
+    if !back.is_empty() {
+        crate::settings::update(cx, move |s| back.iter().rev().for_each(|d| put_back(s, d)));
+    }
+}
+
+fn dropped_pins(s: &mut crate::settings::Settings, folder: &std::path::Path) -> Option<DroppedPins> {
+    let names = s.pinned_names.iter().filter(|(p, _)| p.starts_with(folder)).cloned().collect();
+    let mut pins = Vec::new();
+    for (list, folders) in pin_lists(s) {
+        pins.extend(folders.iter().enumerate().filter(|(_, p)| p.starts_with(folder)).map(|(i, p)| (list.clone(), i, p.clone())));
+    }
+    (!pins.is_empty()).then(|| DroppedPins { folder: folder.to_path_buf(), pins, names })
+}
+
+/// A list or a group that is gone meanwhile stays gone, and a folder pinned again meanwhile stays where it is.
+fn put_back(s: &mut crate::settings::Settings, dropped: &DroppedPins) {
+    for (list, folders) in pin_lists(s) {
+        for (_, i, p) in dropped.pins.iter().filter(|(l, ..)| *l == list) {
+            if !folders.contains(p) {
+                folders.insert((*i).min(folders.len()), p.clone());
+            }
+        }
+    }
+    for (p, name) in &dropped.names {
+        if !s.pinned_names.iter().any(|(q, _)| q == p) {
+            s.pinned_names.push((p.clone(), name.clone()));
+        }
+    }
+}
+
 fn follow_path(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
-    // (the sidebar's folder groups follow it too)
-    crate::sidebar_groups::follow(cx, from, to);
-    pin_names_follow(cx, from, to);
-    // (and the folders of the projects that are not open)
     let mut after = cx.global::<crate::settings::Settings>().clone();
-    if crate::projects::follow(&mut after, from, to) {
+    if follow_in(&mut after, from, to) {
         crate::settings::update(cx, move |s| *s = after);
     }
-    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
-    if let Some(next) = pins_after(&list, from, to) {
-        crate::settings::update(cx, move |s| s.pinned = Some(next));
+}
+
+/// Everything in the settings that follows a folder: the pins, their names, the sidebar's folder groups and the folders of the
+/// projects that are not open. Whether any did.
+fn follow_in(s: &mut crate::settings::Settings, from: &std::path::Path, to: Option<&std::path::Path>) -> bool {
+    let mut changed = crate::projects::follow(s, from, to);
+    if let Some(next) = crate::sidebar_groups::after_move(&s.sidebar_groups, from, to) {
+        s.sidebar_groups = next;
+        changed = true;
     }
+    if let Some(next) = pin_names_after(&s.pinned_names, from, to) {
+        s.pinned_names = next;
+        changed = true;
+    }
+    if let Some(next) = s.pinned.as_ref().and_then(|list| pins_after(list, from, to)) {
+        s.pinned = Some(next);
+        changed = true;
+    }
+    changed
+}
+
+/// The folders whose pins a move of `sources` may take along: the sources, and what is pinned inside them (it may go when the folder
+/// around it stays, because something in there was skipped).
+pub fn pins_to_move(cx: &App, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let pinned = cx.global::<crate::settings::Settings>().pinned.iter().flatten();
+    sources.iter().chain(pinned.filter(|p| sources.iter().any(|s| *p != s && p.starts_with(s)))).cloned().collect()
+}
+
+/// [`pins_follow`] for the (old, new) paths of one batch of renames or moves.
+pub fn pins_follow_batch(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
+    crate::layouts::follow(cx, pairs);
+    let mut after = cx.global::<crate::settings::Settings>().clone();
+    if follow_together(&mut after, pairs) {
+        crate::settings::update(cx, move |s| *s = after);
+    }
+}
+
+/// [`follow_in`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one): each goes
+/// to a name no item can have first, as the tags do (`TagStore::moved_together`).
+fn follow_together(s: &mut crate::settings::Settings, pairs: &[(PathBuf, PathBuf)]) -> bool {
+    use crate::workspace::network_pin;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in pairs {
+        // (and what is pinned by an address, as in `addresses_follow`)
+        let addresses = network_pin::spellings(s, from).into_iter().map(|at| (at, network_pin::address(to).map_or_else(|| to.clone(), PathBuf::from)));
+        for (at, goal) in addresses.chain([(from.clone(), to.clone())]) {
+            let aside = at.with_file_name(format!("\0{}", moved.len()));
+            if follow_in(s, &at, Some(&aside)) {
+                moved.push((aside, goal));
+            }
+        }
+    }
+    for (aside, goal) in &moved {
+        follow_in(s, aside, Some(goal));
+    }
+    !moved.is_empty()
 }
 
 /// Whether the drives' space is read now: when a rustyfiles window has just come in front, or 10 s after the last reading while
@@ -1685,8 +1848,64 @@ mod pins_follow_tests {
             pins_after(&pins, Path::new(r"C:\a\Work"), Some(Path::new(r"C:\a\Job"))),
             Some(vec![PathBuf::from(r"C:\a\Job"), PathBuf::from(r"C:\a\Job\inner"), PathBuf::from(r"D:\Photos")])
         );
+        assert_eq!(
+            pins_after(&pins, Path::new(r"C:\a\Work"), Some(Path::new(r"D:\Photos"))),
+            Some(vec![PathBuf::from(r"D:\Photos\inner"), PathBuf::from(r"D:\Photos")]),
+            "merged into a pinned folder: no second pin on it"
+        );
         assert_eq!(pins_after(&pins, Path::new(r"C:\a\Wor"), None), None, "a name that only starts the same is another folder");
         assert_eq!(pins_after(&pins, Path::new(r"E:\x"), None), None);
+    }
+
+    #[test]
+    fn pins_follow_a_batch_whose_folders_take_each_others_names() {
+        let p = |name: &str| Path::new("top").join(name);
+        let group = |folders| rf_settings::SidebarGroup { name: "g".into(), folders, folded: false };
+        let mut s = crate::settings::Settings {
+            pinned: Some(vec![p("a"), p("b").join("inner"), p("other")]),
+            pinned_names: vec![(p("a"), "First".into())],
+            sidebar_groups: vec![group(vec![p("b"), p("1")])],
+            ..Default::default()
+        };
+        // two that swap, and numbers that shift by one
+        let pairs = [("a", "b"), ("b", "a"), ("1", "2"), ("2", "3")].map(|(from, to)| (p(from), p(to)));
+        assert!(super::follow_together(&mut s, &pairs));
+        assert_eq!(s.pinned, Some(vec![p("b"), p("a").join("inner"), p("other")]));
+        assert_eq!(s.pinned_names, [(p("b"), "First".to_string())]);
+        assert_eq!(s.sidebar_groups[0].folders, [p("a"), p("2")]);
+        assert!(!super::follow_together(&mut s, &[(p("x"), p("y"))]), "nothing of it is pinned");
+    }
+
+    #[test]
+    fn pins_come_back_to_their_places_when_a_delete_is_undone() {
+        let p = |name: &str| Path::new("top").join(name);
+        let group = |folders| rf_settings::SidebarGroup { name: "g".into(), folders, folded: false };
+        let mut s = crate::settings::Settings {
+            pinned: Some(vec![p("a"), p("b"), p("a").join("inner"), p("c")]),
+            pinned_names: vec![(p("a"), "First".into())],
+            sidebar_groups: vec![group(vec![p("c"), p("a")])],
+            project_open: Some("open".into()),
+            projects_outside_pinned: Some(vec![p("b"), p("a")]),
+            projects: vec![rf_settings::Project { name: "other".into(), color: 0, pinned: vec![p("a")], groups: Vec::new() }],
+            ..Default::default()
+        };
+        let before = s.clone();
+        let mut delete = |s: &mut crate::settings::Settings, name: &str| {
+            let dropped = super::dropped_pins(s, &p(name)).expect("it is pinned");
+            assert!(super::follow_in(s, &p(name), None));
+            dropped
+        };
+        let dropped = [delete(&mut s, "a"), delete(&mut s, "b")];
+        assert_eq!((&s.pinned, s.pinned_names.len()), (&Some(vec![p("c")]), 0));
+        assert!(super::dropped_pins(&mut s, &p("x")).is_none());
+        dropped.iter().rev().for_each(|d| super::put_back(&mut s, d));
+        // (a second time changes nothing)
+        dropped.iter().rev().for_each(|d| super::put_back(&mut s, d));
+        assert_eq!(s.pinned, before.pinned);
+        assert_eq!(s.pinned_names, before.pinned_names);
+        assert_eq!(s.sidebar_groups[0].folders, before.sidebar_groups[0].folders);
+        assert_eq!(s.projects_outside_pinned, before.projects_outside_pinned);
+        assert_eq!(s.projects[0].pinned, before.projects[0].pinned);
     }
 }
 

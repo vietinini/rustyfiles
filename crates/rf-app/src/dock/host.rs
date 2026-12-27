@@ -3,7 +3,8 @@
 //!
 //! ONE DOCK PER MONITOR. The host holds a list of [`Dock`]s: a value that is everything ONE monitor has (the monitor, its layout, its three
 //! windows and their glass, its widths, its pointer region, what it holds, whether it is hidden for a full-screen program there). The first
-//! one, [`MonId::HOME`], is the dock the process always had: it follows the primary monitor, takes its band and holds everything (the
+//! one, [`MonId::HOME`], is the dock the process always had: it follows the primary monitor (or the monitor `dock_home_monitor` chooses,
+//! made on it at start and banded like a secondary dock while it is not the primary one), takes its band and holds everything (the
 //! weather, the tray strip, the network and volume buttons). The others are the secondary monitors' docks, found by the monitors'
 //! DEVICE NAMES (`rf_win::dock::monitors`), opened and closed as monitors come and go, and only there while "Dock'u her ekranda göster"
 //! is on. Everything else (the settings, the glass engine, the system watcher, the panels, the icon cache) is shared. With one monitor, or
@@ -107,6 +108,9 @@ pub struct Prefs {
     pub size: super::size_pref::DockSizePref,
     /// A dock on every monitor.
     pub all_monitors: bool,
+    /// The monitor that holds the home dock, by device name; empty is automatic (the Windows primary monitor). A change
+    /// restarts the dock process: the home dock's islands are made on the monitor it starts on.
+    pub home_monitor: String,
     /// Which dock shows which running app.
     pub apps_where: crate::settings::DockAppsWhere,
     /// The pinned apps that are not running in the left island (the middle islands sort their items again).
@@ -195,6 +199,7 @@ impl Prefs {
             fahrenheit: s.dock_weather_fahrenheit,
             size: s.dock_size,
             all_monitors: s.dock_all_monitors && !s.desktop_only,
+            home_monitor: s.dock_home_monitor.clone(),
             apps_where: s.dock_apps_where,
             pins_left: s.dock_pins_left,
             pins_main_only: s.dock_pins_main_only,
@@ -296,6 +301,8 @@ pub struct Changes {
     pub size: bool,
     /// The switch for a dock on every monitor.
     pub monitors: bool,
+    /// The monitor that holds the home dock changed: the dock restarts onto it (see `apply_reloaded`).
+    pub home_monitor: bool,
     /// Which dock shows which app.
     pub apps: bool,
     /// The side islands' height.
@@ -329,6 +336,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,
         monitors: old.all_monitors != new.all_monitors,
+        home_monitor: old.home_monitor != new.home_monitor,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.all_desktops != new.all_desktops || old.window_titles != new.window_titles || old.icon_gap != new.icon_gap,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
         side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre || old.one_bar() != new.one_bar(),
@@ -535,6 +543,12 @@ pub struct Host {
     /// The primary monitor as the last layout saw it: a layout event that comes from another monitor's change does not move the home
     /// dock, and a panel open on the home dock stays where it is for it.
     last_primary: Option<MonitorInfo>,
+    /// The device name of the monitor the home dock stands on (the chosen one while present, else the primary monitor's; see
+    /// `monitors::home_name_of`): a chosen monitor that comes or goes restarts the dock onto the monitor that holds the home dock.
+    home_name: String,
+    /// Whether that monitor is the Windows primary one: while it is not, the home dock is placed and banded like a secondary
+    /// dock (its own monitor's band is told with the others') and the primary monitor's dock is a secondary one.
+    home_on_primary: bool,
     /// Incremented on each display wake so at most one delayed band-backdrop recovery retry stays active.
     wake_gen: u64,
     /// Polls backdrop brightness for adaptive tone; runs only while `Settings::dock_adaptive_tone` is on.
@@ -569,7 +583,7 @@ impl Host {
     /// islands do not climb the screen by the band's height. A secondary dock: its monitor's work area, with the band it keeps there put
     /// back, whether Explorer's taskbar is shown (a toolbar of the dock's own) or hidden by us (`monitors::placement_area`).
     fn area_of(&self, dock: &Dock) -> Option<(MonitorInfo, Rect)> {
-        if dock.id.is_home() {
+        if dock.id.is_home() && self.home_on_primary {
             self.system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)))
         } else {
             Some(secondary_area(dock.monitor, self.prefs.position, &dock.told_bands))
@@ -704,7 +718,14 @@ pub fn dock_edge(cx: &App) -> DockEdge {
 /// exists, so a secondary dock whose monitor still carries an old taskbar band stops floating inside it.
 pub(crate) fn secondary_dock_monitors(cx: &App) -> Vec<String> {
     cx.try_global::<Host>()
-        .map(|h| h.docks.iter().filter_map(|d| d.name.clone()).collect())
+        .map(|h| {
+            let mut names: Vec<String> = h.docks.iter().filter_map(|d| d.name.clone()).collect();
+            // (a home dock on a chosen non-primary monitor is banded like a secondary one, so its monitor is one too)
+            if !h.home_on_primary && !h.home_name.is_empty() {
+                names.push(h.home_name.clone());
+            }
+            names
+        })
         .unwrap_or_default()
 }
 
@@ -2087,7 +2108,7 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
         if !host.prefs.reserves() {
             Vec::new()
         } else {
-            host.docks
+            let mut list: Vec<(String, i32)> = host.docks
                 .iter()
                 .filter_map(|d| {
                     let name = d.name.clone()?;
@@ -2096,13 +2117,26 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
                     let side_unit = host.scale_side_size_of(d).map_or(unit, |(s, z)| rf_win::dock::size::unit(s, z));
                     Some((name, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), super::thin::band_is_thin_on(d.id, cx))))
                 })
-                .collect()
+                .collect();
+            // (the home dock on a chosen non-primary monitor keeps its band the secondary way: the primary monitor's
+            // keeper knows nothing of it, so its band is told with the others')
+            if !host.home_on_primary && !host.home_name.is_empty() {
+                let home = &host.docks[0];
+                if let Some((scale, size)) = host.scale_size_of(home) {
+                    let unit = rf_win::dock::size::unit(scale, size);
+                    let side_unit = host.scale_side_size_of(home).map_or(unit, |(s, z)| rf_win::dock::size::unit(s, z));
+                    list.push((host.home_name.clone(), band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), super::thin::band_is_thin_on(home.id, cx))));
+                }
+            }
+            list
         }
     };
     if let Some(host) = host_mut(cx) {
+        let (home_name, home_secondary) = (host.home_name.clone(), !host.home_on_primary);
         // (remembered: the work area follows the word a moment later, and the islands are placed from it)
         for d in &mut host.docks {
-            if let Some(name) = &d.name {
+            let name = if d.id.is_home() && home_secondary { Some(&home_name) } else { d.name.as_ref() };
+            if let Some(name) = name {
                 match list.iter().find(|(n, _)| n == name) {
                     Some((_, band)) => monitors::remember_band(&mut d.told_bands, *band),
                     None => d.told_bands.clear(),
@@ -2121,7 +2155,12 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
 fn apply_home_reserve(cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(system) = host.system.as_ref() else { return };
-    let band = if host.prefs.reserves() {
+    // (the home dock on a chosen non-primary monitor reserves no band on the primary one: the primary monitor's dock
+    // there is a secondary one, banded with the others in `apply_secondary_bands`, or there is no dock there at all)
+    let band = if !host.home_on_primary {
+        system.reserve_on(None, host.prefs.position);
+        None
+    } else if host.prefs.reserves() {
         // the band is the dock's own height and margins: it follows the size (and any enlarged side islands) too
         let (unit, side_unit) = host.area().map_or((1.0, 1.0), |(m, _)| {
             (
@@ -2157,12 +2196,29 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                     middle.update(cx, |v, cx| v.size_changed(cx));
                 }
             }
+            // (a chosen home monitor that came or went: the home dock stands on another monitor, so the dock starts
+            // again onto it; while it stays, the home dock's monitor is refreshed here, as the secondary docks' are below)
+            if cx.try_global::<Host>().is_some_and(|h| !h.prefs.home_monitor.is_empty()) {
+                let displays = monitors::displays();
+                let chosen = cx.try_global::<Host>().map(|h| h.prefs.home_monitor.clone()).unwrap_or_default();
+                let resolved = monitors::home_name_of(&displays, &chosen);
+                if cx.try_global::<Host>().is_some_and(|h| h.home_name != resolved) {
+                    restart_this_dock(cx);
+                    return;
+                }
+                if let Some(host) = host_mut(cx) {
+                    host.home_on_primary = displays.iter().find(|d| d.name == resolved).map_or(true, |d| d.primary);
+                    if let Some(d) = displays.iter().find(|d| d.name == resolved) {
+                        host.docks[0].monitor = d.info;
+                    }
+                }
+            }
             // the other monitors' docks: opened for a monitor that came, closed for one that went, placed again for one that changed
             let moved = sync_docks(cx);
             // the islands move; a panel that is open would be left where they were - the panel of a dock that moved, that is: a change of
             // another monitor does not move the island a panel on this monitor grew from
             let home_moved = host_mut(cx).is_none_or(|h| {
-                let now = rf_win::dock::primary_monitor();
+                let now = if h.home_on_primary { rf_win::dock::primary_monitor() } else { Some(h.docks[0].monitor) };
                 std::mem::replace(&mut h.last_primary, now) != now
             });
             if panel_is_hit(active(cx), home_moved, &moved) {
@@ -2289,7 +2345,7 @@ fn sync_docks_inner(cx: &mut App, force_refresh: bool) -> Vec<MonId> {
     // (the 2 s look at the other monitors runs only while there is one to look at; a monitor that is plugged in is the system's message)
     rf_win::dock::system::watch_all_monitors(monitors::watch_ticks(switch, have_any, &displays));
     let current: Vec<(String, MonitorInfo)> = host.docks.iter().filter_map(|d| d.name.clone().map(|n| (n, d.monitor))).collect();
-    let mut changes = monitors::reconcile(&current, &displays, switch);
+    let mut changes = monitors::reconcile_home(&current, &displays, switch, &host.prefs.home_monitor);
     if force_refresh {
         // (every secondary dock still wanted: its cached monitor is the old edge's world again, told bands included)
         let mut seen: Vec<String> = changes.iter().filter_map(|c| match c { Change::Close(n) | Change::Refresh(n) | Change::Open(n) => Some(n.clone()), }).collect();
@@ -3491,6 +3547,12 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::look::set_text_color(new.text_color);
     host.prefs = new.clone();
     let left = host.home().left.clone();
+    if ch.home_monitor {
+        // (the home dock's islands were made on the old monitor: the dock starts again onto the new one, as for a
+        // `restart` message; the fresh process reads the whole file again)
+        restart_this_dock(cx);
+        return;
+    }
     crate::settings::apply_window_theme(cx);
     if popup_changed {
         // (an open panel keeps the surface it opened with: it opens again with the new one)
@@ -3763,6 +3825,22 @@ pub fn restart_requested() -> bool {
     RESTART.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Ends this host so the app starts it again at once (the `restart` message's way, age guard included): used when the
+/// monitor that holds the home dock changed, which no layout can do for islands already made on another monitor.
+fn restart_this_dock(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let age = rf_win::process_age_ms();
+        if age < RESTART_NOT_BEFORE_MS {
+            cx.background_executor().timer(Duration::from_millis(RESTART_NOT_BEFORE_MS - age)).await;
+        }
+        crate::shell::exits::log_exit(crate::shell::exits::Exit::RestartMessage, "");
+        RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::shell::taskbar_hide::release_autohide_now();
+        cx.update(shutdown);
+    })
+    .detach();
+}
+
 pub fn shutdown(cx: &mut App) {
     if !cx.has_global::<Host>() {
         return;
@@ -3889,7 +3967,19 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             None
         }
     };
-    let area = system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)));
+    // (the chosen home monitor, when the setting names one that is there and it is not the primary one: the home dock is
+    // made on it and placed like a secondary dock; automatic, or a chosen monitor that is not there, the primary one)
+    let all_displays = monitors::displays();
+    let home_name = monitors::home_name_of(&all_displays, &prefs.home_monitor);
+    let home_chosen = all_displays.iter().find(|d| d.name == home_name && !d.primary);
+    let home_on_primary = home_chosen.is_none();
+    if !prefs.home_monitor.is_empty() && home_chosen.is_none() && all_displays.iter().all(|d| d.name != prefs.home_monitor) {
+        log::warn!("dock: the chosen home monitor {} is not there; the dock stands on the primary monitor", prefs.home_monitor);
+    }
+    let area = match home_chosen {
+        Some(d) => Some((d.info, secondary_area(d.info, prefs.position, &[]).1)),
+        None => system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work))),
+    };
     let Some((monitor, area)) = area else {
         log::error!("dock: this session has no monitor to put the dock on");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::NoMonitor, "");
@@ -3973,7 +4063,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
         autohide_watch: None,
-        last_primary: rf_win::dock::primary_monitor(),
+        last_primary: Some(monitor),
+        home_name,
+        home_on_primary,
         wake_gen: 0,
         tone_watch: None,
     };
@@ -4477,7 +4569,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, home_monitor: String::new(), pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
@@ -4654,8 +4746,8 @@ mod tests {
     fn the_switch_for_the_position_changes_the_weather_source_like_the_city_does() {
         let base = prefs(true, "Ankara");
         let located = Prefs { location: true, ..base.clone() };
-        assert_eq!(changes(&base, &located), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&located, &located), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &located), Changes { home_monitor: false, desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&located, &located), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         // off by default, and the settings carry it through
         assert!(!Prefs::of(&Settings::default()).location);
         assert!(Prefs::of(&Settings { dock_weather_location: true, ..Default::default() }).location);
@@ -4664,16 +4756,16 @@ mod tests {
     #[test]
     fn only_what_changed_is_applied() {
         let base = prefs(true, "Ankara");
-        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(false, "Ankara")), Changes { desktop_only: false, reserve: true, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(true, "İzmir")), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(false, "")), Changes { desktop_only: false, reserve: true, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &base), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &prefs(false, "Ankara")), Changes { home_monitor: false, desktop_only: false, reserve: true, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &prefs(true, "İzmir")), Changes { home_monitor: false, desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &prefs(false, "")), Changes { home_monitor: false, desktop_only: false, reserve: true, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         let still = Prefs { magnify: crate::settings::DockMagnify::Off, ..base.clone() };
         assert!(changes(&base, &still).magnify, "issue 2431: the running dock redraws the icons when magnification changes");
         let bigger = Prefs { size: crate::dock::size_pref::DockSizePref::from_permille(1200), ..base.clone() };
-        assert_eq!(changes(&base, &bigger), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: true, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &bigger), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: true, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         let custom_icon = Prefs { app_icon: Some(r"C:\icons\rf.ico".into()), ..base.clone() };
-        assert_eq!(changes(&base, &custom_icon), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: true, unified: false });
+        assert_eq!(changes(&base, &custom_icon), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: true, unified: false });
         assert!(changes(&custom_icon, &base).app_icon, "clearing back to Default also reloads the dock icon");
         let custom_font = Prefs { font: Some("Consolas".into()), ..base.clone() };
         assert!(changes(&base, &custom_font).font);
@@ -4707,12 +4799,16 @@ mod tests {
     fn the_switch_and_the_apps_rule_are_changes_the_running_dock_acts_on() {
         let base = prefs(true, "Ankara");
         let off = Prefs { all_monitors: false, ..base.clone() };
-        assert_eq!(changes(&base, &off), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: true, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &off), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: true, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         let by_window = Prefs { apps_where: crate::settings::DockAppsWhere::Window, ..base.clone() };
-        assert_eq!(changes(&base, &by_window), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &by_window), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        // automatic by default, the settings carry a chosen monitor through, and choosing one is a change the dock acts on (by restarting onto it)
+        assert!(Prefs::of(&Settings::default()).home_monitor.is_empty());
+        assert_eq!(Prefs::of(&Settings { dock_home_monitor: r"\\.\DISPLAY2".into(), ..Default::default() }).home_monitor, r"\\.\DISPLAY2");
+        assert!(changes(&base, &Prefs { home_monitor: r"\\.\DISPLAY2".into(), ..base.clone() }).home_monitor);
         let main_pins = Prefs { pins_main_only: true, ..base.clone() };
-        assert_eq!(changes(&base, &main_pins), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &main_pins), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &base), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         // the other desktops' windows (issue 5261): only when asked for, and then the apps are listed again
         assert!(!Prefs::of(&Settings::default()).all_desktops);
         assert_eq!(changes(&base, &Prefs { all_desktops: true, ..base.clone() }), changes(&base, &main_pins));
@@ -4723,14 +4819,14 @@ mod tests {
         let base = prefs(true, "Ankara");
         assert!(changes(&base, &Prefs { window_titles: true, ..base.clone() }).apps, "task buttons lay the middle island out again");
         let tall = Prefs { side_tall: true, ..base.clone() };
-        assert_eq!(changes(&base, &tall), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: true, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &tall), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: true, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         for other in [Prefs { other_same: false, ..base.clone() }, Prefs { other_size: 125, ..base.clone() }] {
             assert!(changes(&base, &other).size, "the other monitors' docks are laid out again");
         }
         let bigger_sides = Prefs { side_size: 125, ..base.clone() };
-        assert_eq!(changes(&base, &bigger_sides), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: true, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &bigger_sides), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: true, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         let reordered = Prefs { status: [vec!["volume".into()], Vec::new()], ..base.clone() };
-        assert_eq!(changes(&base, &reordered), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: true, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &reordered), Changes { home_monitor: false, desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: true, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
         let hidden = Prefs { status: [Vec::new(), vec!["security".into()]], ..base.clone() };
         assert!(changes(&base, &hidden).status);
         // the joined Dock moves the side islands: the running one places them again

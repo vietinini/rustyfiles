@@ -3097,6 +3097,28 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     .detach();
 }
 
+/// How far past a monitor's edge, into the monitor that continues there, still counts as being at that edge for the
+/// auto-hide reveal (device px): a pointer aimed at the edge from the monitor below stops just past the boundary
+/// between the two, never dwelling in this monitor's last 2 px (see [`at_the_edge`]).
+const EDGE_CROSS_PX: i32 = 16;
+
+/// Whether the pointer at (`x`, `y`) is at this monitor's edge (logical axes, see `edge_axes`/`logical_point` in
+/// `autohide_step`): inside the monitor, its last 2 px; past the edge, only within [`EDGE_CROSS_PX`] of it and only
+/// where another monitor in `all` (the same logical axes) actually continues past that edge at this `x`. On stacked
+/// monitors (a smaller one below, wider ones above) the boundary over the lower monitor is no physical edge: the
+/// pointer crosses it in a moment and can never be sampled dwelling in the last 2 px, so the upper dock never came
+/// up from that side; the strip just past the boundary is where a pointer aimed at the edge comes to rest. A fast
+/// crossing passes the strip between two looks and brings nothing up, as a pass through the edge does today.
+fn at_the_edge(x: i32, y: i32, r: layout::Rect, all: &[layout::Rect]) -> bool {
+    if x < r.left || x >= r.right {
+        return false;
+    }
+    if y < r.bottom {
+        return y >= r.bottom - 2;
+    }
+    y < r.bottom + EDGE_CROSS_PX && all.iter().any(|o| o.top <= r.bottom && o.bottom > r.bottom && x >= o.left && x < o.right)
+}
+
 /// Whether the pointer has stayed at the screen's edge long enough to bring a hidden dock up: `since` is when it got there (`None`:
 /// it is not there now). A pointer that only passes the edge on its way to the buttons at the bottom of a window leaves it before
 /// `wait` is over, and the dock stays down; with no wait it comes up at once, as it always did.
@@ -3131,6 +3153,7 @@ fn autohide_step(cx: &mut App) -> bool {
     let search = if with_search { rf_win::dock::searchmark::open_at() } else { None };
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
+    let edge0 = host.prefs.position;
     let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool, bool)> = host
         .docks
         .iter()
@@ -3152,6 +3175,8 @@ fn autohide_step(cx: &mut App) -> bool {
             (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered, searching)
         })
         .collect();
+    // (every monitor in logical axes, for the staggered-boundary reveal in `at_the_edge`)
+    let logical_rects: Vec<layout::Rect> = looks.iter().map(|(_, rect, _, _, _)| layout::edge_axes(*rect, edge0)).collect();
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
     // (issue 4667). Without that setting every dock already counts as covered above.
@@ -3169,7 +3194,7 @@ fn autohide_step(cx: &mut App) -> bool {
         // dock would think the pointer is at its own edge while the user works underneath it)
         let in_y = y < r.bottom;
         let (at_edge, near, kept) = (
-            in_x && in_y && y >= r.bottom - 2,
+            at_the_edge(x, y, r, &logical_rects),
             in_x && in_y && y >= r.bottom - band - 16,
             (busy && id == active) || wanting || searching,
         );
@@ -4736,6 +4761,34 @@ mod tests {
             assert!(r.contains(x, y), "{edge:?}");
             assert_eq!(y, r.bottom - 1, "{edge:?}");
         }
+    }
+
+    #[test]
+    fn the_edge_reveal_counts_the_strip_past_a_staggered_boundary() {
+        use super::at_the_edge;
+        use rf_win::dock::layout::Rect;
+        // two wide monitors on top (bottom at 1080) and a smaller one below them (top at 1080, spanning the middle)
+        let top_left = Rect::new(0, 0, 1920, 1080);
+        let top_right = Rect::new(1920, 120, 3840, 1200);
+        let below = Rect::new(960, 1080, 2880, 1620);
+        let all = [top_left, top_right, below];
+        // inside the monitor: only the last 2 px, as before
+        assert!(at_the_edge(500, 1079, top_left, &all));
+        assert!(at_the_edge(500, 1078, top_left, &all));
+        assert!(!at_the_edge(500, 1077, top_left, &all));
+        // past the edge where no monitor continues (the outer parts of the top monitors): never (the cursor cannot be there)
+        assert!(!at_the_edge(500, 1080, top_left, &all));
+        assert!(!at_the_edge(100, 1085, top_left, &all));
+        // past the edge over the monitor below, within the cross strip: at the edge; deeper into that monitor: not
+        assert!(at_the_edge(1200, 1080, top_left, &all));
+        assert!(at_the_edge(1200, 1095, top_left, &all));
+        assert!(!at_the_edge(1200, 1096, top_left, &all));
+        assert!(!at_the_edge(1200, 1200, top_left, &all));
+        // the same boundary from the right-hand monitor (its bottom is lower, the one below reaches its edge too)
+        assert!(at_the_edge(2500, 1200, top_right, &all), "just past its bottom, inside the monitor below");
+        // outside this monitor's span: never this dock's edge
+        assert!(!at_the_edge(2000, 1079, top_left, &all));
+        assert!(!at_the_edge(2000, 1085, top_left, &all));
     }
 
     #[test]

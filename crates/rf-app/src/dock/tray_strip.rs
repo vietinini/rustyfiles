@@ -1262,6 +1262,9 @@ fn finish_click(ps: &PressState, cursor: (i32, i32), cx: &mut App) {
 }
 
 fn deliver(icon: usize, kind: ClickKind, at: (i32, i32), cx: &App) {
+    // (the host answers a program's own questions about its icon from the last rectangles it was told: tell it the strip
+    // that was last used first, so a menu anchored there opens on that monitor, not the home dock's)
+    report_rects(cx);
     let Some((key, id)) = cx.try_global::<TrayState>().and_then(|s| s.icons().get(icon)).map(|i| (i.key, i.id.clone())) else { return };
     if !tray_source::deliver_click(key, TrayClick { kind, at, id }) {
         log::debug!("tray: a click on an icon that is not there any more");
@@ -1315,6 +1318,7 @@ pub fn focus_strip(cx: &mut App) -> bool {
     let previous = rf_win::dock::foreground_root();
     let first = st.key_at_stop(0);
     cx.update_global::<TrayState, _>(|s, _| {
+        s.report_mon = host::MonId::HOME;
         s.kb = Some(Keyboard { cursor: 0, on: first, previous: if previous == hwnd { 0 } else { previous }, opened_at: Instant::now(), been_front: false });
     });
     sync_tip_block(cx);

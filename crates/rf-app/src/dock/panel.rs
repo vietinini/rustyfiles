@@ -60,7 +60,7 @@ pub use tray_panel::{OVERFLOW, overflow_mon, overflow_rect, toggle_overflow_on, 
 // The safe-removal panel (its slot and hooks are in `eject_panel.rs`, a child module for the same reason).
 #[path = "eject_panel.rs"]
 mod eject_panel;
-pub use eject_panel::{EJECT, toggle_eject};
+pub use eject_panel::{EJECT, toggle_eject, toggle_eject_on};
 
 /// The Start panel's size when the screen has the room, logical px (642 x 720; `StartHooks::size` shortens it to the room above the
 /// island).

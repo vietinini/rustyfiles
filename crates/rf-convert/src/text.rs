@@ -12,6 +12,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::doc::Level;
+
 /// A text format the converter reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextFormat {
@@ -134,13 +136,17 @@ pub fn convert_text(text: &str, from: TextFormat, to: TextFormat, title: &str) -
         (TextFormat::Txt, TextFormat::Html) => page(title, &plain_to_html_body(&text)),
         (TextFormat::Md, TextFormat::Html) => {
             let mut options = markdown::Options::gfm();
+            // (the properties a notes program or a site writer keeps above the text are no part of it)
+            options.parse.constructs.frontmatter = true;
             // (the page itself forbids scripts: see `page`)
             options.compile.allow_dangerous_html = true;
             let body = markdown::to_html_with_options(&text, &options).map_err(|m| anyhow::anyhow!("{m}"))?;
             page(title, &body)
         }
         (TextFormat::Md, TextFormat::Txt) => {
-            let mut tree = markdown::to_mdast(&text, &markdown::ParseOptions::gfm()).map_err(|m| anyhow::anyhow!("{m}"))?;
+            let mut options = markdown::ParseOptions::gfm();
+            options.constructs.frontmatter = true;
+            let mut tree = markdown::to_mdast(&text, &options).map_err(|m| anyhow::anyhow!("{m}"))?;
             let mut addresses = std::collections::HashMap::new();
             link_addresses(&tree, &mut addresses);
             resolve_links(&mut tree, &addresses);
@@ -274,12 +280,35 @@ fn resolve_links(node: &mut markdown::mdast::Node, addresses: &std::collections:
 /// times, and with every level indented further its text would be gigabytes.
 const MAX_INDENT: usize = 32;
 
+/// Reads the tag `name` when it is `<sup>` or `<sub>`: what stands between it and its end becomes raised or lowered signs in `out`.
+/// `open` is the level and the place of the one that is open.
+fn level_tag(name: &str, closing: bool, out: &mut String, open: &mut Option<(Level, usize)>) {
+    let level = match name {
+        "sup" => Level::Above,
+        "sub" => Level::Below,
+        _ => return,
+    };
+    if !closing {
+        *open = Some((level, out.len()));
+    } else if let Some((level, start)) = open.take() {
+        if let Some(signs) = out.get(start..).map(|text| level.signs(text)) {
+            out.truncate(start);
+            out.push_str(&signs);
+        }
+    }
+}
+
 /// The words of a Markdown tree as plain text: block things on lines of their own, list items with a dash or their number, a link's
 /// address after its words when they differ, a picture as its description.
 fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
     use markdown::mdast::Node;
     let kids = |out: &mut String, depth: usize| {
+        let mut level = None;
         for c in node.children().into_iter().flatten() {
+            if let Node::Html(h) = c {
+                let tag = h.value.trim_start_matches('<').trim_end_matches('>').trim().to_ascii_lowercase();
+                level_tag(tag.trim_start_matches('/'), tag.starts_with('/'), out, &mut level);
+            }
             md_plain(c, out, depth);
         }
     };
@@ -325,6 +354,15 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
             if !l.url.is_empty() && words.trim() != bare && !l.url.starts_with('#') {
                 let _ = write!(out, " ({})", l.url);
             }
+        }
+        // (a note and its mark in the text find each other by the number)
+        Node::FootnoteReference(f) => {
+            let _ = write!(out, "[{}]", f.label.as_ref().unwrap_or(&f.identifier));
+        }
+        Node::FootnoteDefinition(f) => {
+            let _ = write!(out, "[{}] ", f.label.as_ref().unwrap_or(&f.identifier));
+            kids(out, depth);
+            block_end(out);
         }
         Node::ThematicBreak(_) => {
             out.push_str("----------");
@@ -377,7 +415,7 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
             kids(out, depth);
             block_end(out);
         }
-        Node::Paragraph(_) | Node::Heading(_) | Node::Blockquote(_) | Node::FootnoteDefinition(_) => {
+        Node::Paragraph(_) | Node::Heading(_) | Node::Blockquote(_) => {
             kids(out, depth);
             block_end(out);
         }
@@ -428,6 +466,9 @@ fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
+/// The elements that have a place in a page's `<head>`.
+pub(crate) const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "noframes", "template"];
+
 /// The words of an HTML page as plain text: what is in `<script>`, `<style>`, `<head>` and comments is left out, block elements
 /// (paragraphs, headings, list items, table rows, `<br>`) end their line, table cells are apart by a tab, a picture is its
 /// description, the usual character references are read. Spaces and line ends inside the text count as one space, except inside `<pre>`.
@@ -437,24 +478,39 @@ fn html_to_plain(html: &str) -> String {
         "header", "footer", "nav", "aside", "main", "figure", "figcaption", "dl", "dt", "dd", "address", "form", "fieldset", "details", "summary",
     ];
     const SKIP: &[&str] = &["script", "style", "head", "noscript", "template", "svg", "title"];
-    const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "template"];
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
     let mut pre = 0usize;
+    // where the table cell the reader is in began
+    let mut cell: Option<usize> = None;
     let mut skip: Option<String> = None;
     // the lists the reader is in, a numbered one with its next number, and where the last item's mark ended
     let mut lists: Vec<Option<u32>> = Vec::new();
     let mut mark_end = 0usize;
-    let push_text = |out: &mut String, text: &str, pre: bool| {
+    let mut level = None;
+    // (`depth` is the number of lists around the text: a line it begins stands under the words of its item, not under the dash)
+    let push_text = |out: &mut String, text: &str, pre: bool, depth: usize| {
         let text = decode_entities(text);
+        let indent = "  ".repeat(depth.min(MAX_INDENT));
         if pre {
-            out.push_str(&text);
+            for (i, line) in text.split('\n').enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                if !line.is_empty() && out.ends_with('\n') {
+                    out.push_str(&indent);
+                }
+                out.push_str(line);
+            }
             return;
         }
         for (i, word) in text.split_whitespace().enumerate() {
             let starts_space = i > 0 || text.starts_with(char::is_whitespace);
             if starts_space && !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
                 out.push(' ');
+            }
+            if out.ends_with('\n') {
+                out.push_str(&indent);
             }
             out.push_str(word);
         }
@@ -466,12 +522,12 @@ fn html_to_plain(html: &str) -> String {
     while !rest.is_empty() {
         let Some(lt) = rest.find('<') else {
             if skip.is_none() {
-                push_text(&mut out, rest, pre > 0);
+                push_text(&mut out, rest, pre > 0, lists.len());
             }
             break;
         };
         if skip.is_none() {
-            push_text(&mut out, &rest[..lt], pre > 0);
+            push_text(&mut out, &rest[..lt], pre > 0, lists.len());
         }
         rest = &rest[lt..];
         if let Some(after) = rest.strip_prefix("<!--") {
@@ -481,7 +537,7 @@ fn html_to_plain(html: &str) -> String {
         // (a "<" that no name follows is a sign of the text: "1 < 2")
         if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
             if skip.is_none() {
-                push_text(&mut out, "<", pre > 0);
+                push_text(&mut out, "<", pre > 0, lists.len());
             }
             rest = &rest[1..];
             continue;
@@ -513,24 +569,41 @@ fn html_to_plain(html: &str) -> String {
         }
         // (a browser puts the marks around a short quote: they are not in the page's text)
         if name == "q" {
-            push_text(&mut out, if closing { "\u{201d}" } else { "\u{201c}" }, pre > 0);
+            push_text(&mut out, if closing { "\u{201d}" } else { "\u{201c}" }, pre > 0, lists.len());
             continue;
         }
         // (a picture is its description, as in the text of a Markdown file)
         if name == "img" {
             if let Some((_, alt)) = crate::doc_read::parse_attrs(&tag[name.len()..]).into_iter().find(|(key, _)| key == "alt") {
                 // (its references are read already: the next reading gives the same text back)
-                push_text(&mut out, &alt.replace('&', "&amp;"), pre > 0);
+                push_text(&mut out, &alt.replace('&', "&amp;"), pre > 0, lists.len());
             }
             continue;
         }
+        level_tag(&name, closing, &mut out, &mut level);
         if name == "pre" {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
         }
         if name == "td" || name == "th" {
-            if closing {
+            if !closing {
+                cell = Some(out.len());
+                continue;
+            }
+            // (a cell of one paragraph is a cell of its row, as one of bare words; one of more lines keeps them)
+            if let Some(words) = cell.take().and_then(|start| out.get(start..)) {
+                let line = words.trim_end_matches('\n');
+                if !line.contains('\n') {
+                    out.truncate(out.len() - (words.len() - line.len()));
+                }
+            }
+            if !out.ends_with("\n\n") {
                 out.push('\t');
             }
+            continue;
+        }
+        if name == "tr" || name == "table" {
+            cell = None;
+        } else if cell == Some(out.len()) && BLOCKS.contains(&name.as_str()) && !matches!(name.as_str(), "ul" | "ol" | "li") {
             continue;
         }
         if name == "li" && !closing {
@@ -570,8 +643,9 @@ fn html_to_plain(html: &str) -> String {
             if !out.is_empty() && (name == "br" || !out.ends_with('\n')) {
                 out.push('\n');
             }
-            // (a paragraph, heading or table ends with an empty line after it)
-            if closing && matches!(name.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "blockquote" | "pre" | "ul" | "ol") {
+            // (a paragraph, heading or table ends with an empty line after it; a list inside another one does not)
+            let inner_list = matches!(name.as_str(), "ul" | "ol") && !lists.is_empty();
+            if closing && !inner_list && matches!(name.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "blockquote" | "pre" | "ul" | "ol") {
                 out.push('\n');
             }
         }
@@ -689,6 +763,18 @@ mod tests {
     }
 
     #[test]
+    fn raised_and_lowered_text_has_its_signs_in_text() {
+        let page = "<p>10 m<sup>2</sup>, 10<SUP class=\"e\">-3</SUP>, H<sub>2</sub>O, the 1<sup>st</sup>, <b>x</b><sup><b>2</b></sup>, a note<sup>[1]</sup></p>";
+        let text = "10 m², 10⁻³, H₂O, the 1st, x², a note[1]\n";
+        assert_eq!(html_to_plain(page), text);
+        assert_eq!(html_to_plain("<ul><li><sup>2</sup>H</li></ul><table><tr><td>m<sup>2</sup></td><td>4</td></tr></table>"), "- ²H\n\nm²\t4\n");
+        // (one that is never ended, and an end without a start)
+        assert_eq!(html_to_plain("<p>10<sup>2</p><p>next</sup> 3</sub></p>"), "102\n\nnext 3\n");
+        let md = "10 m<sup>2</sup>, 10<SUP>-3</SUP>, H<sub>2</sub>O, the 1<sup>st</sup>, **x**<sup>**2**</sup>, a note<sup>\\[1\\]</sup>\n\n# 5<sup>2</sup>\n\n| m<sup>2</sup> |\n|---|\n| 4 |\n";
+        assert_eq!(convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap(), format!("{text}\n5²\n\nm²\n4\n"));
+    }
+
+    #[test]
     fn a_short_quote_has_its_marks_in_text() {
         assert_eq!(html_to_plain("<p>He said <q>come <b>in</b></q>.</p>"), "He said \u{201c}come in\u{201d}.\n");
     }
@@ -704,6 +790,13 @@ mod tests {
     }
 
     #[test]
+    fn a_footnote_keeps_its_number_in_text() {
+        let text = |md: &str| convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
+        assert_eq!(text("Tea[^1] and buns[^Bun].\n\n[^1]: Black.\n[^Bun]: With *raisins*.\n\n    And more.\n"), "Tea[1] and buns[Bun].\n\n[1] Black.\n\n[Bun] With raisins.\n\nAnd more.\n");
+        assert_eq!(text("a[^none] b\n"), "a[^none] b\n", "no such note: the text as it is");
+    }
+
+    #[test]
     fn a_link_by_label_keeps_its_address() {
         let md = "See [the *docs*][1], [Home] and [none].\n\n> [quoted][1]\n\n[1]: https://a.com\n[home]: https://b.com \"title\"\n[1]: https://second.com\n";
         let txt = convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
@@ -713,7 +806,7 @@ mod tests {
     #[test]
     fn a_numbered_list_of_a_page_has_its_numbers_in_text() {
         assert_eq!(html_to_plain("<ol><li>a</li><li><p>b</p></li></ol>"), "1. a\n2. b\n");
-        assert_eq!(html_to_plain("<ol class=x start=\"4\"><li>a<ul><li>dot</ul><li>b</ol><ul><li>c</ul>"), "4. a\n  - dot\n\n5. b\n\n- c\n");
+        assert_eq!(html_to_plain("<ol class=x start=\"4\"><li>a<ul><li>dot</ul><li>b</ol><ul><li>c</ul>"), "4. a\n  - dot\n5. b\n\n- c\n");
     }
 
     #[test]
@@ -722,6 +815,14 @@ mod tests {
         let text = |md: &str| convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
         assert_eq!(text("1. a\n   - b\n     more\n2. c\n\n   para\n\nend\n"), "1. a\n  - b\n    more\n2. c\n  para\n\nend\n");
         assert_eq!(text("- x\n\n  ```\n  if y:\n      z\n  ```\n- w\n"), "- x\n  if y:\n      z\n- w\n");
+    }
+
+    #[test]
+    fn every_line_of_a_pages_list_item_is_indented_under_it() {
+        assert_eq!(html_to_plain("<ul><li>a<br>b<ul><li>c<p>d</p></li></ul>e</li><li>f</li></ul>g"), "- a\n  b\n  - c\n    d\n\n  e\n- f\n\ng\n");
+        assert_eq!(html_to_plain("<ol><li>run<pre>if x:\n    <b>y</b>\nz</pre></li></ol>"), "1. run\n  if x:\n      y\n  z\n");
+        assert_eq!(html_to_plain("<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>"), "- a\n  - b\n- c\n");
+        assert_eq!(html_to_plain("<ul>\n <li>a</li>\n <li>b <i>c</i> d</li>\n</ul>\n<p>e</p>"), "- a\n- b c d\n\ne\n");
     }
 
     #[test]
@@ -812,6 +913,18 @@ mod tests {
     }
 
     #[test]
+    fn the_properties_above_a_note_are_not_its_words() {
+        for md in ["---\ntitle: Notes\ntags: [a, b]\n---\n\n# Plan\n\nText.\n", "+++\ntitle = \"Notes\"\n+++\n\n# Plan\n\nText.\n"] {
+            assert_eq!(convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap(), "Plan\n\nText.\n");
+            let html = convert_text(md, TextFormat::Md, TextFormat::Html, "n").unwrap();
+            assert!(html.contains("<h1>Plan</h1>") && !html.contains("Notes"), "{html}");
+        }
+        // a line at the top that nothing closes, and one further down, are lines as before
+        assert_eq!(convert_text("---\n\nText.\n", TextFormat::Md, TextFormat::Txt, "").unwrap(), "----------\n\nText.\n");
+        assert_eq!(convert_text("A\n\n---\n\nB\n\n---\n", TextFormat::Md, TextFormat::Txt, "").unwrap(), "A\n\n----------\n\nB\n\n----------\n");
+    }
+
+    #[test]
     fn a_picture_of_a_page_leaves_its_description_in_text() {
         assert_eq!(html_to_plain("<p>See <img src=a.png alt=\"the red &amp; blue > plan\"/> here</p>"), "See the red & blue > plan here\n");
         assert_eq!(html_to_plain("<IMG ALT='&amp;lt;'><img src=dot.gif alt=\"\"><img src=b.png>"), "&lt;\n");
@@ -821,7 +934,7 @@ mod tests {
 
     #[test]
     fn a_list_items_paragraph_stays_beside_its_dash() {
-        assert_eq!(html_to_plain("<ul>\n<li>\n<p>one</p>\n<p>more</p></li><li><div><b>two</b></div></li></ul>"), "- one\n\nmore\n\n- two\n");
+        assert_eq!(html_to_plain("<ul>\n<li>\n<p>one</p>\n<p>more</p></li><li><div><b>two</b></div></li></ul>"), "- one\n\n  more\n\n- two\n");
         assert_eq!(html_to_plain("<p>a - <div>b</div>"), "a -\nb\n");
     }
 
@@ -837,6 +950,21 @@ mod tests {
         assert_eq!(html_to_plain("<p>I <3 it, 1<2</p>end"), "I <3 it, 1<2\n\nend\n");
         assert_eq!(html_to_plain("<a title=\"a > b\" href = 'x>y'>link</a>"), "link\n");
         assert_eq!(html_to_plain("<a href=it's>link</a>, <b title=\"open>bold</b>"), "link, bold\n");
+    }
+
+    #[test]
+    fn a_table_with_paragraphs_in_its_cells_keeps_its_rows() {
+        let page = "<table>\n<tr>\n<td>\n<p>Tea</p>\n</td>\n<td><p>3</p></td></tr><tr><td><div>Bun</div></td><td><p>&nbsp;</p></td><td>4<br></td></tr></table>end";
+        assert_eq!(html_to_plain(page), "Tea\t3\nBun\t\t4\n\nend\n");
+        assert_eq!(html_to_plain("<table><tr><td>a<td><tr><td>b</table>d"), "a\nb\n\nd\n", "end tags left out");
+        assert_eq!(html_to_plain("<table><tr><td>a</td><td><ul><li>€</li></ul></td><td>b</td></tr></table>"), "a\n- €\tb\n");
+        // (the empty cells' tabs go before the list: where its cell began is inside the sign by then)
+        assert!(html_to_plain("<table><tr><td>a</td><td></td><td></td><td></td><td><ul><li>€</li></ul></td></tr></table>").starts_with("a\n- €\n"));
+        // a table that lays out a page: what has lines of its own keeps them
+        let page = "<table><tr><td><p>one</p><p>two</p></td><td><p>three</p></td></tr></table>";
+        assert_eq!(html_to_plain(page), "one\n\ntwo\n\nthree\n");
+        let page = "<table><tr><td><table><tr><td><p>x</p></td><td>y</td></tr></table></td><td><h1>T</h1><p>z</p></td></tr></table>";
+        assert_eq!(html_to_plain(page), "x\ty\n\nT\n\nz\n");
     }
 
     #[test]

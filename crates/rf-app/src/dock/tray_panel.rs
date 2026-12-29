@@ -14,6 +14,7 @@ use rf_win::dock::layout::Rect;
 use super::{Hooks, PanelId, Side, Slot, host, host_global, open_hidden, panel};
 use crate::dock::host::Kind;
 use crate::dock::tray_overflow::OverflowView;
+use crate::dock::tray_strip;
 
 /// The overflow panel.
 pub const OVERFLOW: PanelId = PanelId("tray-overflow");
@@ -26,9 +27,11 @@ struct OverflowHooks {
 impl Hooks for OverflowHooks {
     fn on_open(&self, dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn on_reopen(&self, _dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn redraw(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |_, window, _| window.refresh());
@@ -38,6 +41,7 @@ impl Hooks for OverflowHooks {
     }
     fn on_close(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_close(window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn on_hidden(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
@@ -58,12 +62,14 @@ pub(super) fn create(cx: &mut App) -> bool {
     if panel(cx).is_some_and(|p| p.slot(OVERFLOW).is_some()) {
         return true;
     }
-    let Some((scale, _)) = host::monitor_work(cx) else { return false };
-    let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
+    // (the monitor the panel was asked to open on: its scale and its right island's glass, not the active dock's)
+    let want = panel(cx).map_or(host::MonId::HOME, |p| p.want_mon);
+    let Some((scale, _)) = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == want).map(|(_, m)| (m.scale(), m.work)).or_else(|| host::monitor_work(cx)) else { return false };
+    let Some(near) = host::visible_glass_rect_on(want, Kind::Right, cx).or_else(|| host::visible_glass_rect(Kind::Right, cx)) else { return false };
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
     // (the window starts at the size the panel has now: its icons' grid, or the empty panel's text; it is fitted again as they change)
-    let size = crate::dock::tray_strip::overflow_size(cx);
+    let size = tray_strip::overflow_size(cx);
     let Some(handle) = open_hidden(size, display, near, scale, OverflowView::new, cx) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
@@ -75,10 +81,24 @@ pub(super) fn create(cx: &mut App) -> bool {
     true
 }
 
-/// The chevron's click: opens the overflow panel, closes it when it is the open one.
+/// The chevron's click: opens the overflow panel on that chevron's monitor, closes it when it is the open one there.
+pub fn toggle_overflow_on(mon: host::MonId, cx: &mut App) {
+    // (remembered before the window is made, so `create` above already builds it for this monitor)
+    host_global(cx).want_mon = mon;
+    super::more::toggle_made(OVERFLOW, mon, cx);
+}
+
+/// [`toggle_overflow_on`] for the home dock's strip (the keyboard walk lives there).
 pub fn toggle_overflow(cx: &mut App) {
-    // (the tray strip is the home dock's)
-    super::more::toggle_made(OVERFLOW, crate::dock::host::MonId::HOME, cx);
+    toggle_overflow_on(crate::dock::host::MonId::HOME, cx);
+}
+
+/// The monitor the overflow panel belongs to: the one it was asked to open on while it is open or opening, else the active dock's.
+pub fn overflow_mon(cx: &App) -> crate::dock::host::MonId {
+    match panel(cx) {
+        Some(p) if p.open == Some(OVERFLOW) || p.after == Some(OVERFLOW) => p.want_mon,
+        _ => host::active(cx),
+    }
 }
 
 /// [`toggle_overflow`] for the keyboard walk in the tray strip: the foreground is the right island then (the strip took the keyboard for

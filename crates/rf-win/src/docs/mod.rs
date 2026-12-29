@@ -159,6 +159,13 @@ impl Para {
         self.run.push_str(t);
     }
 
+    /// Ends the line, unless it has just begun.
+    fn new_line(&mut self) {
+        if self.run.chars().last().or(self.out.chars().last()).is_some_and(|c| c != '\n') {
+            self.run.push('\n');
+        }
+    }
+
     /// Ends the run: its text goes out with the marks around the words (not around the spaces
     /// at its ends, which would stop them from being marks).
     fn flush(&mut self) {
@@ -267,12 +274,36 @@ fn heading_level(style: &str) -> Option<usize> {
     digits.parse::<usize>().ok().filter(|n| (1..=6).contains(n))
 }
 
+/// Whether a node is a part of an equation: its letters are runs and texts too, but only the whole equation says what they mean.
+fn in_equation(n: roxmltree::Node) -> bool {
+    n.ancestors().skip(1).any(|a| a.tag_name().name() == "oMath")
+}
+
+/// The texts in an element of an Office file, in their order, an equation as one of them.
+fn texts(n: roxmltree::Node) -> Vec<String> {
+    let text = |d: roxmltree::Node| match d.tag_name().name() {
+        "oMath" => Some(rf_convert::equation_text(d)),
+        "t" if !in_equation(d) => d.text().map(str::to_string),
+        _ => None,
+    };
+    n.descendants().filter_map(text).collect()
+}
+
 fn docx_para(p: roxmltree::Node) -> (String, Option<usize>, bool) {
     let props = child(p, "pPr");
     let level = props.and_then(|pp| child(pp, "pStyle")).and_then(|s| attr(s, "val")).and_then(heading_level);
     let listed = props.is_some_and(|pp| child(pp, "numPr").is_some());
     let mut para = Para::default();
-    for r in p.descendants().filter(|n| n.tag_name().name() == "r") {
+    for r in p.descendants().filter(|n| matches!(n.tag_name().name(), "r" | "oMath") && !in_equation(*n)) {
+        // (an equation in an `oMathPara` has a line of its own)
+        let own_line = |n: Option<roxmltree::Node>| n.is_some_and(|n| n.tag_name().name() == "oMathPara");
+        if own_line(r.parent()) || own_line(r.prev_sibling_element()) {
+            para.new_line();
+        }
+        if r.tag_name().name() == "oMath" {
+            para.text(&rf_convert::equation_text(r), false, false);
+            continue;
+        }
         let rp = child(r, "rPr");
         let (bold, italic) = (on(rp, "b"), on(rp, "i"));
         for c in r.children() {
@@ -306,7 +337,7 @@ fn docx_blocks(parent: roxmltree::Node, out: &mut String) -> bool {
                     .map(|r| {
                         r.children()
                             .filter(|c| c.tag_name().name() == "tc")
-                            .map(|c| c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect::<Vec<_>>().join(" "))
+                            .map(|c| texts(c).join(" "))
                             .collect()
                     })
                     .collect();
@@ -530,6 +561,15 @@ fn column_of(cell_ref: &str) -> usize {
 const SHEET_ROWS: usize = 500;
 const SHEET_COLS: usize = 40;
 
+/// The number of a cell the way Excel shows it: 3.3 where the file says 3.3000000000000003, 350 for 350.0. A very long, very small or
+/// very large one stays as the file has it.
+fn shown_number(raw: &str) -> String {
+    match raw.trim().parse::<f64>() {
+        Ok(f) if f == 0.0 || (1e-9..1e15).contains(&f.abs()) => rf_convert::table::number_text(rf_convert::table::without_noise(f)),
+        _ => raw.to_string(),
+    }
+}
+
 fn xlsx_sheet(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> {
     let doc = roxmltree::Document::parse(xml).context(crate::tr::tr("Sayfa okunamadı"))?;
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -551,6 +591,7 @@ fn xlsx_sheet(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> 
                 Some("s") => raw.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
                 Some("inlineStr") => c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect(),
                 Some("b") => if raw == "1" { "TRUE" } else { "FALSE" }.to_string(),
+                None | Some("n") => shown_number(raw),
                 _ => raw.to_string(),
             };
             if cells.len() <= col {
@@ -646,7 +687,7 @@ fn pptx(path: &Path) -> Result<String> {
         let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Slayt okunamadı"))?;
         let mut lines: Vec<String> = Vec::new();
         for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
-            let text: String = p.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect();
+            let text = texts(p).concat();
             if !text.trim().is_empty() {
                 lines.push(text.trim().to_string());
             }
@@ -745,6 +786,27 @@ fn double_byte(byte: u8, codepage: u32) -> Option<(&'static encoding_rs::Encodin
     Some((enc, (0x81..=0xFE).contains(&byte) && !(codepage == 932 && (0xA0..=0xDF).contains(&byte))))
 }
 
+/// The code page of an RTF font's `\fcharsetN`. `None` where the document's own one stays: Western (0), the default (1), and the fonts
+/// of symbols (2).
+fn charset_codepage(charset: i32) -> Option<u32> {
+    Some(match charset {
+        128 => 932,
+        129 => 949,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        _ => return None,
+    })
+}
+
 /// Groups whose content is not the document's text.
 const RTF_SKIP: &[&str] = &[
     "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "headerl", "headerr", "footerl", "footerr", "footnote", "themedata", "colorschememapping",
@@ -761,10 +823,19 @@ fn rtf(bytes: &[u8]) -> String {
         skip: bool,
         /// How many characters follow a `\uN` for readers that don't know Unicode.
         uc: usize,
+        /// The font in use, by its number in the font table; `None` is the document's own one.
+        font: Option<i32>,
+        /// The text is hidden, or was deleted while Word kept track of changes: Word shows neither on the page.
+        hidden: bool,
+        deleted: bool,
     }
     let mut stack: Vec<State> = Vec::new();
-    let mut st = State { bold: false, italic: false, skip: false, uc: 1 };
+    let mut st = State { bold: false, italic: false, skip: false, uc: 1, font: None, hidden: false, deleted: false };
     let mut codepage = 1252u32;
+    // the code pages of the fonts that name a script: WordPad writes the bytes of a Russian text in the one of its font, whatever the
+    // document says at its start
+    let mut fonts: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+    let mut default_font = 0;
     let mut out = String::new();
     let mut para = Para::default();
     let mut pending_skip = 0usize;
@@ -775,7 +846,7 @@ fn rtf(bytes: &[u8]) -> String {
     let n = bytes.len();
     macro_rules! put {
         ($s:expr) => {
-            if !st.skip {
+            if !(st.skip || st.hidden || st.deleted) {
                 if pending_skip > 0 {
                     pending_skip -= 1;
                 } else {
@@ -788,8 +859,9 @@ fn rtf(bytes: &[u8]) -> String {
         ($b:expr) => {{
             let b: u8 = $b;
             let mut buf = [0u8; 4];
+            let codepage = fonts.get(&st.font.unwrap_or(default_font)).copied().unwrap_or(codepage);
             match double_byte(b, codepage) {
-                _ if st.skip => {}
+                _ if st.skip || st.hidden || st.deleted => {}
                 _ if pending_skip > 0 => pending_skip -= 1,
                 Some((enc, _)) if lead.is_some() => put!(&enc.decode_without_bom_handling(&[lead.take().unwrap_or(0), b]).0),
                 Some((_, true)) => lead = Some(b),
@@ -840,11 +912,23 @@ fn rtf(bytes: &[u8]) -> String {
                                 push_block(&mut out, &done);
                             }
                         }
+                        // so many bytes of a picture follow as they are: a brace among them is not the end of a group
+                        "bin" => i = i.saturating_add(num.unwrap_or(0).max(0) as usize).min(n),
                         "line" => put!("\n"),
                         "tab" | "cell" => put!("\t"),
                         "b" => st.bold = num != Some(0),
                         "i" => st.italic = num != Some(0),
-                        "plain" => (st.bold, st.italic) = (false, false),
+                        "plain" => (st.bold, st.italic, st.font, st.hidden, st.deleted) = (false, false, None, false, false),
+                        "v" => st.hidden = num != Some(0),
+                        "deleted" => st.deleted = num != Some(0),
+                        "deff" => default_font = num.unwrap_or(0),
+                        // (in the font table too, where it says which font the rest is about)
+                        "f" => st.font = num,
+                        "fcharset" => {
+                            if let (Some(font), Some(page)) = (st.font, num.and_then(charset_codepage)) {
+                                fonts.insert(font, page);
+                            }
+                        }
                         "ansicpg" => codepage = num.unwrap_or(1252).max(0) as u32,
                         "uc" => st.uc = num.unwrap_or(1).max(0) as usize,
                         "u" => {
@@ -864,7 +948,7 @@ fn rtf(bytes: &[u8]) -> String {
                                     let mut b = [0u8; 4];
                                     put!(ch.encode_utf8(&mut b));
                                 }
-                                if !st.skip {
+                                if !(st.skip || st.hidden || st.deleted) {
                                     pending_skip = st.uc;
                                 }
                             }
@@ -872,6 +956,9 @@ fn rtf(bytes: &[u8]) -> String {
                         "emdash" => put!("—"),
                         "endash" => put!("–"),
                         "bullet" => put!("•"),
+                        "emspace" => put!("\u{2003}"),
+                        "enspace" => put!("\u{2002}"),
+                        "qmspace" => put!("\u{2005}"),
                         "lquote" => put!("‘"),
                         "rquote" => put!("’"),
                         "ldblquote" => put!("“"),
@@ -892,6 +979,8 @@ fn rtf(bytes: &[u8]) -> String {
                         // "\*": a group newer readers know and older ones are told to ignore
                         b'*' => st.skip = true,
                         b'~' => put!("\u{a0}"),
+                        // a hyphen at which the line must not break ("\-" is one that only shows at the end of a line)
+                        b'_' => put!("-"),
                         b'\\' | b'{' | b'}' => {
                             let s = [c];
                             put!(std::str::from_utf8(&s).unwrap_or(""));
@@ -1133,6 +1222,30 @@ mod tests {
     }
 
     #[test]
+    fn an_equation_is_not_shown_as_its_bare_letters() {
+        let arg = |name: &str, t: &str| format!("<m:{name}><m:r><m:t>{t}</m:t></m:r></m:{name}>");
+        let half = format!("<m:oMath><m:f>{}{}</m:f></m:oMath>", arg("num", "x+1"), arg("den", "2"));
+        let run = |t: &str| format!("<w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r>");
+        let xml = format!(
+            r#"<w:document xmlns:w="w" xmlns:m="m"><w:body><w:p>{}{half}{}</w:p><w:p><m:oMathPara>{half}{half}</m:oMathPara></w:p><w:p>{}<m:oMathPara>{half}</m:oMathPara>{}</w:p><w:tbl><w:tr><w:tc><w:p>{}{half}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+            run("y = "),
+            run(" here"),
+            run("over"),
+            run("under"),
+            run("y =")
+        );
+        let p = tmp("equation.docx");
+        zip_of(&p, &[("word/document.xml", &xml)]);
+        let Doc::Markdown(md) = read(&p, Kind::Docx, &|s| s.to_string()).unwrap() else { panic!() };
+        assert_eq!(md, "y = (x+1)/2 here\n\n(x+1)/2  \n(x+1)/2\n\nover  \n(x+1)/2  \nunder\n\n| y = (x+1)/2 |\n| --- |\n\n");
+        let p = tmp("equation.pptx");
+        let slide = format!(r#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:a14="a14" xmlns:m="m"><a:p><a:r><a:t>Half</a:t></a:r></a:p><a:p><a:r><a:t>y = </a:t></a:r><a14:m>{half}</a14:m></a:p></p:sld>"#);
+        zip_of(&p, &[("ppt/slides/slide1.xml", &slide)]);
+        let Doc::Markdown(md) = read(&p, Kind::Pptx, &|s| s.to_string()).unwrap() else { panic!() };
+        assert_eq!(md, "## 1. Half\n\n- y = (x+1)/2\n\n");
+    }
+
+    #[test]
     fn a_saved_web_page_shows_the_page_and_not_the_mail_around_it() {
         // as Edge and Chrome save it
         let mht = "From: <Saved by Blink>\r\nSubject: =?utf-8?Q?x?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"----B1\"\r\n\r\n\r\n------B1\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Location: https://x/\r\n\r\n<html><head><meta charset=3D\"utf-8\"><title>T</title></head><body><p>G=C3=BCn=\r\nayd=C4=B1n 1=3D1</p></body></html>\r\n------B1\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n------B1--\r\n";
@@ -1150,6 +1263,26 @@ mod tests {
     fn epub_is_a_document() {
         assert_eq!(kind_of("epub", b"PK\x03\x04"), Some(Kind::Epub));
         assert_eq!(kind_of("epub", b"not a zip"), None);
+    }
+
+    #[test]
+    fn a_sheet_shows_its_numbers_without_the_noise_of_the_file() {
+        for (raw, shown) in [
+            ("3.3000000000000003", "3.3"),
+            ("350.0", "350"),
+            ("-0.30000000000000004", "-0.3"),
+            ("0", "0"),
+            ("3.141592653589793", "3.141592653589793"),
+            ("12345678901234567", "12345678901234567"),
+            ("1E-300", "1E-300"),
+            ("NaN", "NaN"),
+            ("", ""),
+        ] {
+            assert_eq!(super::shown_number(raw), shown, "{raw}");
+        }
+        // (a text that looks like a number keeps every digit)
+        let xml = r#"<worksheet xmlns="x"><sheetData><row r="1"><c r="A1"><v>2.5000000000000004</v></c><c r="B1" t="str"><v>1.50</v></c></row></sheetData></worksheet>"#;
+        assert_eq!(super::xlsx_sheet(xml, &[]).unwrap().0, [["2.5", "1.50"]]);
     }
 
     #[test]
@@ -1323,11 +1456,32 @@ mod tests {
     }
 
     #[test]
+    fn rtf_steps_over_the_bytes_of_a_picture() {
+        assert_eq!(rtf(b"{\\rtf1\\ansi before {\\pict\\wmetafile8\\bin12 }}\\b x}\x00{\xff\\y}after}"), "before after\n\n");
+        // a picture that says it is longer than the file
+        assert_eq!(rtf(br"{\rtf1\ansi text{\pict\bin2000000000 abc}}"), "text\n\n");
+    }
+
+    #[test]
+    fn rtf_leaves_out_what_word_does_not_show() {
+        assert_eq!(rtf(br"{\rtf1\ansi price {\v internal \u351?\'e9 note}100\v secret\v0  EUR}"), "price 100 EUR\n\n");
+        assert_eq!(rtf(br"{\rtf1\ansi {\deleted\revauthdel1 old }{\revised new} text}"), "new text\n\n");
+        // \plain ends it too, and a paragraph that follows is there
+        assert_eq!(rtf(br"{\rtf1\ansi a\v b\plain c\par d}"), "ac\n\nd\n\n");
+    }
+
+    #[test]
     fn rtf_becomes_markdown() {
         let src = br"{\rtf1\ansi\ansicpg1254\deff0{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}{\*\generator Riched20;}\pard Merhaba {\b kal\'fdn} ve {\i e\u287?ik}\par \'dd\'fe \u8364?5 \{tamam\}\line ikinci sat\u305?r\par}";
         let md = rtf(src);
         assert_eq!(md, "Merhaba **kalın** ve *eğik*\n\nİş €5 {tamam}  \nikinci satır\n\n");
         assert_eq!(kind_of("rtf", br"{\rtf1\ansi"), Some(Kind::Rtf));
+    }
+
+    #[test]
+    fn rtf_keeps_the_hyphens_and_spaces_that_do_not_break() {
+        assert_eq!(rtf(br"{\rtf1\ansi e\_mail, 0532\_123, co\-operate}"), "e-mail, 0532-123, cooperate\n\n");
+        assert_eq!(rtf(br"{\rtf1\ansi a\emspace b\enspace c\qmspace d}"), "a\u{2003}b\u{2002}c\u{2005}d\n\n");
     }
 
     #[test]
@@ -1341,6 +1495,18 @@ mod tests {
         assert_eq!(rtf(b"{\\rtf1\\ansi\\ansicpg950 \xa4\xa4\xa4\xe5}"), "中文\n\n");
         // with both of them, the stand-in of two bytes is left out whole
         assert_eq!(rtf(br"{\rtf1\ansi\ansicpg932\uc2 \u26085\'93\'fa\u26412\'96\'7b.}"), "日本.\n\n");
+    }
+
+    #[test]
+    fn rtf_letters_are_read_as_their_font_has_them() {
+        // as WordPad writes it: the document is Western, the Russian and Greek words are in fonts of their own
+        let fonts = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Calibri;}{\f1\fnil\fcharset204 Calibri;}{\f2\fnil\fcharset161 Calibri;}{\f3\fnil\fcharset128 MS Gothic;}}";
+        let text = r"\f0 caf\'e9 \f1\'cf\'f0\'e8\'e2\'e5\'f2 {\f2\'e1\'e2} \'e4\'e0 \f3\'93\'fa\plain  \'e9}";
+        assert_eq!(rtf(format!("{fonts}{text}").as_bytes()), "café Привет αβ да 日 é\n\n");
+        // the font the document starts with
+        assert_eq!(rtf(br"{\rtf1\ansi\deff3{\fonttbl{\f3\fcharset238 Arial;}}\'b3\'f3d\'9f}"), "łódź\n\n");
+        // a Western font leaves the document's code page alone
+        assert_eq!(rtf(br"{\rtf1\ansi\ansicpg1254{\fonttbl{\f0\fcharset0 Arial;}}\f0 \'fe}"), "ş\n\n");
     }
 
     #[test]

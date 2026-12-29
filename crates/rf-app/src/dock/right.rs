@@ -564,7 +564,7 @@ impl RightIsland {
                         self.toggle_ime(cx);
                     } else {
                         self.controls_from = Some(sp.which);
-                        run_status(sp.which, cx);
+                        run_status(sp.which, self.mon, cx);
                     }
                 }
                 cx.notify();
@@ -943,14 +943,14 @@ impl RightIsland {
 /// What a click on one of the island's own buttons does: safe removal opens our own panel with the drives, Windows Security opens
 /// that app, the network and the volume symbol open the control centre. (The input language is the island's own:
 /// `RightIsland::open_methods_menu`; the island does not take the focus, so the window the user types in is still in front.)
-fn run_status(which: Status, cx: &mut App) {
+fn run_status(which: Status, mon: MonId, cx: &mut App) {
     match which {
-        Status::Eject => super::panel::toggle_eject(cx),
+        Status::Eject => super::panel::toggle_eject_on(mon, cx),
         Status::Security => super::panel_parts::open_uri("windowsdefender:"),
         // (the island's own: `RightIsland::open_methods_menu`, `RightIsland::toggle_ime`)
         Status::Language | Status::ImeMode => {}
-        Status::Volume => open_volume(cx),
-        Status::Network | Status::Battery => open_controls(cx),
+        Status::Volume => open_volume(mon, cx),
+        Status::Network | Status::Battery => open_controls(mon, cx),
     }
 }
 
@@ -1506,9 +1506,9 @@ fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
 }
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
-fn open_controls(cx: &mut App) {
+fn open_controls(mon: MonId, cx: &mut App) {
     if own_control_centre(cx) {
-        super::panel::toggle_control_centre_on(MonId::HOME, cx);
+        super::panel::toggle_control_centre_on(mon, cx);
     } else {
         rf_win::dock::triggers::quick_settings();
     }
@@ -1523,11 +1523,11 @@ fn volume_opens_mixer(cx: &App) -> bool {
 /// What a click on the volume symbol does: as the network symbol's, or, with the setting above, the control centre with its mixer
 /// open: a user who had EarTrumpet for that wanted it in the one button he already clicks. The wheel over the symbol is the
 /// system's volume either way (`RightIsland::volume_scrolled`).
-fn open_volume(cx: &mut App) {
+fn open_volume(mon: MonId, cx: &mut App) {
     if own_control_centre(cx) && volume_opens_mixer(cx) {
-        super::panel::toggle_mixer_on(MonId::HOME, cx);
+        super::panel::toggle_mixer_on(mon, cx);
     } else {
-        open_controls(cx);
+        open_controls(mon, cx);
     }
 }
 
@@ -1544,9 +1544,9 @@ fn volume_right_click_menu(setting: Option<bool>) -> bool {
 
 /// A right click on the volume symbol with the menu switch off: the output devices, to choose the one Windows plays to (issue 22).
 /// Our control centre opens with its list of them open; with Windows' own quick settings in use, it is Windows' sound page.
-fn open_output_devices(cx: &mut App) {
+fn open_output_devices(mon: MonId, cx: &mut App) {
     if own_control_centre(cx) {
-        super::panel::show_output_devices_on(MonId::HOME, cx);
+        super::panel::show_output_devices_on(mon, cx);
     } else {
         super::panel_parts::open_uri("ms-settings:sound");
     }
@@ -1690,7 +1690,7 @@ impl Render for RightIsland {
                             d.on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| {
                                 if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
                                     me.controls_from = Some(Status::Volume);
-                                    open_output_devices(cx);
+                                    open_output_devices(me.mon, cx);
                                 }
                             }))
                         })

@@ -63,8 +63,8 @@ pub fn json(sheet: &Sheet, compact: bool) -> Vec<u8> {
             Cell::Text(s) => serde_json::to_string(s).unwrap_or_default(),
             Cell::Int(i) => i.to_string(),
             Cell::Number(n) | Cell::Decimal(n, _) => serde_json::Number::from_f64(*n).map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
-            Cell::Bool(b) => b.to_string(),
-            Cell::Date(d) => format!("\"{}\"", d.iso('T')),
+            Cell::Bool(b) | Cell::BoolAs(b, _) => b.to_string(),
+            Cell::Date(d) | Cell::DateAs(d, _) => format!("\"{}\"", d.iso('T')),
         }
     };
     let quoted_keys: Vec<String> = keys.iter().map(|k| serde_json::to_string(k).unwrap_or_default()).collect();
@@ -224,11 +224,15 @@ pub fn xlsx(workbook: &Workbook) -> Result<Vec<u8>> {
     let mut book = Book::new();
     let date = Format::new().set_num_format("yyyy-mm-dd");
     let date_time = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
+    // (a column's width in pixels, as Excel counts it: 7 a digit, 5 around them)
+    let chars = |n: u32| n * 7 + 5;
     let names = sheet_names(workbook);
     for (sheet, name) in workbook.iter().zip(&names) {
         anyhow::ensure!(sheet.rows.len() <= 1_048_576 && sheet.width() <= 16_384, "{name}: more rows or columns than an Excel sheet holds");
         let ws = book.add_worksheet();
         ws.set_name(name)?;
+        // the columns with dates, and whether one of them has a time
+        let mut dates = std::collections::BTreeMap::<u16, bool>::new();
         for (r, row) in sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
                 let (r, c) = (r as u32, c as u16);
@@ -248,14 +252,15 @@ pub fn xlsx(workbook: &Workbook) -> Result<Vec<u8>> {
                     Cell::Number(n) | Cell::Decimal(n, _) => {
                         ws.write_number(r, c, *n)?;
                     }
-                    Cell::Bool(b) => {
+                    Cell::Bool(b) | Cell::BoolAs(b, _) => {
                         ws.write_boolean(r, c, *b)?;
                     }
-                    Cell::Date(d) => {
+                    Cell::Date(d) | Cell::DateAs(d, _) => {
                         let made = ExcelDateTime::from_ymd(d.year, d.month, d.day).and_then(|x| if d.time { x.and_hms(d.hour as u16, d.minute, d.second) } else { Ok(x) });
                         match made {
                             Ok(x) => {
                                 ws.write_datetime_with_format(r, c, &x, if d.time { &date_time } else { &date })?;
+                                *dates.entry(c).or_default() |= d.time;
                             }
                             Err(_) => {
                                 ws.write_string(r, c, d.iso(' '))?;
@@ -265,9 +270,13 @@ pub fn xlsx(workbook: &Workbook) -> Result<Vec<u8>> {
                 }
             }
         }
+        // (Excel shows a date that does not fit as `#######`, and the fitting below takes every date for `mm/dd/yyyy`: this is the least)
+        for (&c, &time) in &dates {
+            ws.set_column_width_pixels(c, chars(if time { 19 } else { 10 }))?;
+        }
         // (fitting every column reads every cell once more: only for the sheets that are not huge)
         if sheet.rows.len() * sheet.width().max(1) <= 200_000 {
-            ws.set_autofit_max_width(60).autofit();
+            ws.set_autofit_max_width(chars(60)).autofit();
         }
     }
     if workbook.is_empty() {
@@ -331,10 +340,10 @@ fn ods_cell(cell: &Cell, out: &mut String) {
             let v = cell.text();
             out.push_str(&format!("<table:table-cell office:value-type=\"float\" office:value=\"{v}\" calcext:value-type=\"float\"><text:p>{v}</text:p></table:table-cell>"));
         }
-        Cell::Bool(b) => {
+        Cell::Bool(b) | Cell::BoolAs(b, _) => {
             out.push_str(&format!("<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"{b}\" calcext:value-type=\"boolean\"><text:p>{}</text:p></table:table-cell>", if *b { "TRUE" } else { "FALSE" }));
         }
-        Cell::Date(d) => {
+        Cell::Date(d) | Cell::DateAs(d, _) => {
             let style = if d.time { "ce-datetime" } else { "ce-date" };
             out.push_str(&format!(
                 "<table:table-cell table:style-name=\"{style}\" office:value-type=\"date\" office:date-value=\"{}\" calcext:value-type=\"date\"><text:p>{}</text:p></table:table-cell>",
@@ -441,6 +450,21 @@ mod tests {
     }
 
     #[test]
+    fn a_truth_value_and_a_time_stay_as_the_file_writes_them() {
+        let read = |csv: &str| sheet(crate::table::parse_csv(csv.as_bytes(), None).unwrap());
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        let s = read("on,at\ntrue,2024-05-01T13:30\nFalse,2024-05-01 13:30:05\nTRUE,2024-05-01\n");
+        assert_eq!(text(csv(&s, '\t')), "\u{feff}on\tat\r\ntrue\t2024-05-01T13:30\r\nFalse\t2024-05-01 13:30:05\r\nTRUE\t2024-05-01\r\n");
+        assert!(text(markdown(&s)).contains("| true | 2024-05-01T13:30 |\n| False | 2024-05-01 13:30:05 |\n"));
+        assert!(text(html(&s, "")).contains("<td>true</td><td>2024-05-01T13:30</td>"));
+        // (where a cell has a type, they still have theirs)
+        assert!(text(json(&s, true)).starts_with("[{\"on\":true,\"at\":\"2024-05-01T13:30:00\"},{\"on\":false,"));
+        let mut cells = String::new();
+        s.rows[1].iter().for_each(|c| ods_cell(c, &mut cells));
+        assert!(cells.contains("office:boolean-value=\"true\"") && cells.contains("office:date-value=\"2024-05-01T13:30:00\""), "{cells}");
+    }
+
+    #[test]
     fn json_is_a_list_of_objects() {
         let s = sheet(vec![
             vec![t("name"), t(""), t("name")],
@@ -461,6 +485,25 @@ mod tests {
         assert!(h.contains("<td>a|b &lt;i&gt;<br>next</td><td class=\"num\">3</td>"));
         let m = String::from_utf8(markdown(&s)).unwrap();
         assert_eq!(m, "| Name | Qty |\n| --- | ---: |\n| a\\|b \\<i\\><br>next | 3 |\n| x | 4 |\n");
+    }
+
+    #[test]
+    fn a_date_fits_its_column_in_excel() {
+        // (the widths Excel is given, in characters, by column)
+        let widths = |rows: Vec<Vec<Cell>>| -> Vec<f64> {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(xlsx(&vec![sheet(rows)]).unwrap())).unwrap();
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+            let value = |col: &str, name: &str| col.split(&format!(" {name}=\"")).nth(1).unwrap().split('"').next().unwrap().parse::<f64>().unwrap();
+            xml.split("<col ").skip(1).map(|c| format!(" {c}")).flat_map(|c| vec![value(&c, "width"); (value(&c, "max") - value(&c, "min")) as usize + 1]).collect()
+        };
+        let (day, moment) = (Cell::infer("2026-12-01", false), Cell::infer("2026-12-01 13:30:00", false));
+        let w = widths(vec![vec![day.clone(), moment, t(&"a word ".repeat(30)), Cell::Int(1)]]);
+        assert!(w[0] >= 10.0 && w[1] >= 19.0, "{w:?}");
+        assert!((50.0..61.0).contains(&w[2]), "a long text gets a wide column, not an endless one: {w:?}");
+        assert!(w[3] < 5.0, "{w:?}");
+        // (a sheet too large to be fitted)
+        assert!(widths(vec![vec![day]; 200_001])[0] >= 10.0);
     }
 
     #[test]

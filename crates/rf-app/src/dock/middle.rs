@@ -1366,8 +1366,9 @@ impl MiddleIsland {
             // (the preview is placed on the monitor of the dock the pointer is on; while a panel is open on another monitor's dock the
             // pop-ups belong to that one, and no preview opens here)
             let info = info.filter(|_| host::claim_active(self.mon, cx));
-            // (nor while a panel is open: the pointer did not come to the icon, the layout moved it there; issue 570)
-            let info = info.filter(|_| !super::panel::is_open(cx));
+            // (while a panel is open on this same dock a deliberate hover still previews: `hover_preview` suppresses
+            // only an icon the pointer was already on when the panel opened, and one a moved layout puts under a still
+            // pointer, issue 570)
             hover_preview::icon_hover(info, cx);
         } else if self.hover_ix == Some(ix) {
             // (a leave that arrives after the next icon's enter is not news)

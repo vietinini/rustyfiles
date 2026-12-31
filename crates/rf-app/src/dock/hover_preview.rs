@@ -97,6 +97,9 @@ struct PreviewHost {
     basis: Option<(f32, Rect, i32)>,
     /// Each app's windows in the order they were first seen (`preview::keep_order`): the cards keep their places.
     orders: std::collections::HashMap<String, Vec<isize>>,
+    /// Where the pointer was when a panel last opened (device px): an icon that comes under a still pointer when the
+    /// panel opens (the layout moved, issue 570) does not ask for a preview; one the pointer deliberately moved to does.
+    panel_at: Option<(i32, i32)>,
 }
 
 impl Global for PreviewHost {}
@@ -126,6 +129,7 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
             generation: 0,
             basis: None,
             orders: std::collections::HashMap::new(),
+            panel_at: None,
         });
     }
     cx.global_mut::<PreviewHost>()
@@ -150,10 +154,32 @@ fn enabled(cx: &App) -> bool {
     cx.try_global::<Settings>().is_none_or(|s| s.dock_hover_previews)
 }
 
+/// Whether `cursor` is still where the pointer was when a panel opened (`panel_at`): the layout moved an icon under
+/// a still pointer, it did not come to the icon (issue 570). Pure, for the test below.
+fn panel_stationary(panel_at: Option<(i32, i32)>, cursor: Option<(i32, i32)>) -> bool {
+    match (panel_at, cursor) {
+        (Some((px, py)), Some((x, y))) => (x - px).pow(2) + (y - py).pow(2) <= 16,
+        _ => false,
+    }
+}
+
 /// The pointer is on the icon of a running app (`Some`), or on nothing a preview belongs to (`None`).
 pub fn icon_hover(info: Option<IconInfo>, cx: &mut App) {
     if !enabled(cx) {
         return;
+    }
+    // (while a panel is open, an icon that came under a still pointer when it opened is not asked for (issue 570);
+    // one the pointer has since moved to is: the marking above is forgotten once the panel is shut or it moved away)
+    if info.is_some() {
+        let at_panel = cx.try_global::<PreviewHost>().and_then(|h| h.panel_at);
+        if at_panel.is_some() && !super::panel::is_open(cx) {
+            cx.global_mut::<PreviewHost>().panel_at = None;
+        } else if panel_stationary(at_panel, geo::cursor()) {
+            feed(Input::Icon(None), cx);
+            return;
+        } else if at_panel.is_some() {
+            cx.global_mut::<PreviewHost>().panel_at = None;
+        }
     }
     let input = match info {
         Some(i) => {
@@ -229,9 +255,8 @@ pub fn clicked(cx: &mut App) {
 /// does not ask again until the pointer leaves it (issue 570: opening Start showed the terminal's preview for a moment, from an icon
 /// the pointer rested on while the dock's layout moved under it).
 pub fn panel_opening(cx: &mut App) {
-    if cx.has_global::<PreviewHost>() {
-        feed(Input::Click, cx);
-    }
+    host_g(cx).panel_at = geo::cursor();
+    feed(Input::Click, cx);
 }
 
 /// A menu is open (`true`) or no longer is: no preview meanwhile.
@@ -1017,6 +1042,20 @@ impl Render for PreviewView {
 #[cfg(test)]
 mod tests {
     use super::with_alpha;
+
+    #[test]
+    fn a_still_pointer_at_a_panel_opening_is_not_a_hover_but_a_moved_one_is() {
+        use super::panel_stationary;
+        // the layout moved an icon under the resting pointer (issue 570): still at the panel's place
+        assert!(panel_stationary(Some((100, 200)), Some((100, 200))));
+        assert!(panel_stationary(Some((100, 200)), Some((104, 200))), "a few px of jitter is still resting");
+        // the pointer deliberately went to an icon after the panel opened
+        assert!(!panel_stationary(Some((100, 200)), Some((105, 200))));
+        assert!(!panel_stationary(Some((100, 200)), Some((500, 200))));
+        // no panel was opened, or the pointer cannot be told: nothing is suppressed
+        assert!(!panel_stationary(None, Some((100, 200))));
+        assert!(!panel_stationary(Some((100, 200)), None));
+    }
 
     #[test]
     fn an_open_preview_tracks_taskbar_changes_without_reopening_a_closed_card() {

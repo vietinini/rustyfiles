@@ -1366,6 +1366,205 @@ pub mod editors {
     }
 }
 
+pub mod terminals {
+    //! The terminal emulators installed on this machine, by their command on the PATH or `.desktop` file, for "Open in Terminal"
+    //! (Settings > Developer tools).
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Terminal {
+        pub name: &'static str,
+        pub exe: PathBuf,
+    }
+
+    /// Common terminals in display order, matched by command name on the PATH.
+    pub(crate) const KNOWN: &[(&str, &[&str])] = &[
+        ("GNOME Terminal", &["gnome-terminal"]),
+        ("Ptyxis", &["ptyxis"]),
+        ("Console", &["kgx"]),
+        ("Konsole", &["konsole"]),
+        ("Xfce Terminal", &["xfce4-terminal"]),
+        ("Ghostty", &["ghostty"]),
+        ("Kitty", &["kitty"]),
+        ("Alacritty", &["alacritty"]),
+        ("WezTerm", &["wezterm"]),
+        ("Foot", &["foot"]),
+        ("Tilix", &["tilix"]),
+        ("Terminator", &["terminator"]),
+        ("MATE Terminal", &["mate-terminal"]),
+        ("QTerminal", &["qterminal"]),
+        ("LXTerminal", &["lxterminal"]),
+        ("COSMIC Terminal", &["cosmic-term"]),
+        ("Rio", &["rio"]),
+        ("Warp", &["warp-terminal"]),
+        ("XTerm", &["xterm"]),
+    ];
+
+    /// A list is taken as it is for this long before it is looked for again.
+    const FRESH: Duration = Duration::from_secs(15);
+    static FOUND: Mutex<(Vec<Terminal>, Option<Option<String>>, Option<Instant>)> = Mutex::new((Vec::new(), None, None));
+
+    fn runs(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+
+    fn find_on_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+        std::env::split_paths(path)
+            .filter(|d| d.is_absolute() && !d.ends_with("sbin"))
+            .map(|d| d.join(name))
+            .find(|p| runs(p))
+    }
+
+    fn on_path(path: &std::ffi::OsStr) -> Vec<Terminal> {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path).filter(|d| d.is_absolute() && !d.ends_with("sbin")).collect();
+        KNOWN
+            .iter()
+            .filter_map(|(name, commands)| {
+                let exe = commands.iter().flat_map(|c| dirs.iter().map(move |d| d.join(c))).find(|p| runs(p))?;
+                Some(Terminal { name, exe })
+            })
+            .collect()
+    }
+
+    /// The terminals found by name, then the others that a `.desktop` file describes (`TerminalEmulator`), each program once.
+    fn with_desktop_files(mut list: Vec<Terminal>, path: &std::ffi::OsStr) -> Vec<Terminal> {
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        for (name, exe) in crate::terminal_entries::found(path) {
+            if !list.iter().any(|t| same(&t.exe, &exe)) {
+                list.push(Terminal { name, exe });
+            }
+        }
+        list
+    }
+
+    fn basename_without_wrapper(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        Some(name.strip_suffix(".wrapper").unwrap_or(name).to_string())
+    }
+
+    fn known_name(cmd: &str) -> Option<&'static str> {
+        KNOWN.iter().find(|(_, commands)| commands.iter().any(|c| c.eq_ignore_ascii_case(cmd))).map(|(name, _)| *name)
+    }
+
+    /// A readable name for `program`, following symlinks (such as `x-terminal-emulator -> gnome-terminal.wrapper`) and checking `list`
+    /// and [`KNOWN`].
+    pub fn friendly_name(program: &str, list: &[Terminal], path: Option<&std::ffi::OsStr>) -> String {
+        let trimmed = program.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let located = if trimmed.contains('/') {
+            PathBuf::from(trimmed)
+        } else {
+            path.and_then(|p| find_on_path(p, trimmed)).unwrap_or_else(|| PathBuf::from(trimmed))
+        };
+        let resolved = std::fs::canonicalize(&located).unwrap_or_else(|_| located.clone());
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        if let Some(found) = list.iter().find(|t| same(&t.exe, &located) || same(&t.exe, &resolved)) {
+            return found.name.to_string();
+        }
+        if let Some(base) = basename_without_wrapper(&resolved)
+            && let Some(name) = known_name(&base)
+        {
+            return name.to_string();
+        }
+        if let Some(base) = basename_without_wrapper(&located)
+            && let Some(name) = known_name(&base)
+        {
+            return name.to_string();
+        }
+        basename_without_wrapper(&resolved)
+            .or_else(|| basename_without_wrapper(&located))
+            .unwrap_or_else(|| trimmed.to_string())
+    }
+
+    /// The terminals as last found, the automatic terminal's name (`None` before first scan, `Some(None)` when none found), and
+    /// whether that was just now. Never waits.
+    pub fn peek() -> (Vec<Terminal>, Option<Option<String>>, bool) {
+        let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        (found.0.clone(), found.1.clone(), found.2.is_some_and(|at| at.elapsed() < FRESH))
+    }
+
+    /// Looks for them again (blocking): whether the list or automatic terminal name is different now.
+    pub fn refresh() -> bool {
+        let path = std::env::var_os("PATH");
+        let now = path.as_deref().map(|p| with_desktop_files(on_path(p), p)).unwrap_or_default();
+        let auto = crate::shell::automatic_terminal_with_list(&now);
+        let auto_name = Some(auto.map(|p| friendly_name(&p, &now, path.as_deref())));
+        let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = found.2.is_none() || found.0 != now || found.1 != auto_name;
+        *found = (now, auto_name, Some(Instant::now()));
+        changed
+    }
+
+    /// Matches `program` (a full path, symlink, bare command name, or `.wrapper` name) against `list` and [`KNOWN`].
+    pub fn name_of(list: &[Terminal], program: &str) -> Option<&'static str> {
+        let trimmed = program.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = Path::new(trimmed);
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        if let Some(found) = list.iter().find(|t| same(&t.exe, path) || same(&t.exe, &resolved)) {
+            return Some(found.name);
+        }
+        basename_without_wrapper(&resolved)
+            .and_then(|b| known_name(&b))
+            .or_else(|| basename_without_wrapper(path).and_then(|b| known_name(&b)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_terminals_on_the_path_are_found_in_their_order() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("rf-terminals-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for (file, mode) in [("sbin/kitty", 0o755), ("a/ghostty", 0o755), ("a/alacritty", 0o644), ("b/konsole", 0o755), ("b/ghostty", 0o755)] {
+                let p = dir.join(file);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, "").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let path = std::env::join_paths(["sbin", "a", "b"].map(|d| dir.join(d))).unwrap();
+            let found: Vec<_> = on_path(&path).into_iter().map(|t| (t.name, t.exe)).collect();
+            assert_eq!(found, [("Konsole", dir.join("b/konsole")), ("Ghostty", dir.join("a/ghostty"))]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn friendly_name_follows_symlinks_and_strips_wrapper_suffix() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("rf-terminals-sym-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let wrapper = dir.join("gnome-terminal.wrapper");
+            std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let link = dir.join("x-terminal-emulator");
+            std::os::unix::fs::symlink(&wrapper, &link).unwrap();
+            let path = std::env::join_paths([&dir]).unwrap();
+            assert_eq!(friendly_name("x-terminal-emulator", &[], Some(&path)), "GNOME Terminal");
+            assert_eq!(friendly_name(link.to_str().unwrap(), &[], None), "GNOME Terminal");
+            let custom = dir.join("my-custom-term");
+            std::fs::write(&custom, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let list = vec![Terminal { name: "My Custom Term", exe: custom.clone() }];
+            assert_eq!(friendly_name(custom.to_str().unwrap(), &list, None), "My Custom Term");
+            assert_eq!(name_of(&list, custom.to_str().unwrap()), Some("My Custom Term"));
+            assert_eq!(name_of(&list, "kitty"), Some("Kitty"));
+            assert_eq!(name_of(&list, "/usr/bin/gnome-terminal.wrapper"), Some("GNOME Terminal"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 pub mod encoding {
     pub fn legacy_ansi_codepage() -> u32 { 65001 }
     /// UTF-8, else the old code page the letters look like (a text from an old Windows program).
@@ -1502,7 +1701,6 @@ pub mod fastdelete {
     pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
         crate::ops::delete_permanent(paths, &tracker)
     }
-    pub fn remove_verified(_files: &[PathBuf], _dirs: &[PathBuf]) -> bool { false }
     pub fn threads_for(_paths: &[PathBuf]) -> usize { 1 }
 }
 
@@ -1600,7 +1798,10 @@ pub mod fileactions {
             out.push(cmd("gsettings", &["set", "org.cinnamon.desktop.background", "picture-uri", &uri]));
         } else if named(&["mate"]) && has("gsettings") {
             out.push(cmd("gsettings", &["set", "org.mate.background", "picture-filename", &plain]));
-        } else if named(&["kde", "plasma"]) && has("qdbus") {
+        } else if named(&["kde", "plasma"])
+            // (Qt 6 has it under a name of its own, so a computer with Plasma 6 often has no `qdbus`, #8678)
+            && let Some(qdbus) = ["qdbus", "qdbus6", "qdbus-qt6"].into_iter().find(|p| has(p))
+        {
             // each desktop's background is its own plasma item: a script asks every one for its configuration.
             // The URI is percent-encoded, so no quote of the user's file name can end the script's string.
             let script = format!(
@@ -1613,7 +1814,10 @@ pub mod fileactions {
                 ),
                 uri
             );
-            out.push(cmd("qdbus", &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+            out.push(cmd(qdbus, &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+        } else if named(&["kde", "plasma"]) && has("plasma-apply-wallpaperimage") {
+            // Plasma's own tool, always there since 5.21; second, as it refuses a name with an apostrophe
+            out.push(cmd("plasma-apply-wallpaperimage", &[&plain]));
         } else if named(&["xfce", "xfce5"]) && has("xfconf-query") {
             out.push(cmd("xfconf-query", &["-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/workspace0/last-image", "-s", &plain]));
         } else if named(&["sway"]) && has("swaymsg") {
@@ -1636,6 +1840,23 @@ pub mod fileactions {
         out
     }
 
+    /// Xfce keeps a picture for every screen and workspace, under a name with the screen's own ("monitoreDP-1"): the command for each of
+    /// those that `listing` (`xfconf-query -l`) has. The one name it was sent to is of old versions, and nothing changed (#8679). With
+    /// none in the listing the command stays as it is. Pure.
+    fn for_every_xfce_screen(command: &WallpaperCommand, listing: &str) -> Vec<WallpaperCommand> {
+        let found: Vec<WallpaperCommand> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with("/backdrop/") && name.ends_with("/last-image"))
+            .map(|name| WallpaperCommand {
+                program: command.program.clone(),
+                // (the name stands after "-p")
+                args: command.args.iter().enumerate().map(|(i, a)| if i > 0 && command.args[i - 1] == "-p" { name.to_string() } else { a.clone() }).collect(),
+            })
+            .collect();
+        if found.is_empty() { vec![command.clone()] } else { found }
+    }
+
     /// Puts `path` on the background with the first tool that works ([`wallpaper_commands`]). The picture must be a file of its
     /// own: a picture inside an archive is extracted by the app before this is called.
     pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
@@ -1647,7 +1868,13 @@ pub mod fileactions {
             std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
         );
-        let commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        let mut commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        if let [c] = &commands[..]
+            && c.program == "xfconf-query"
+            && let Ok(out) = std::process::Command::new(&c.program).args(["-c", "xfce4-desktop", "-l"]).output()
+        {
+            commands = for_every_xfce_screen(c, &String::from_utf8_lossy(&out.stdout));
+        }
         if commands.is_empty() {
             anyhow::bail!(
                 "no program here sets the wallpaper (desktop: {})",
@@ -1784,6 +2011,19 @@ pub mod fileactions {
         }
 
         #[test]
+        fn plasma_6_is_asked_through_the_tools_it_has() {
+            let p = Path::new("/tmp/a b.png");
+            for tool in [&["qdbus6", "feh"], &["qdbus-qt6", "feh"]] {
+                let cmds = wallpaper_commands(p, &["kde".into()], &tools(tool));
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].program, tool[0]);
+                assert!(cmds[0].args.last().unwrap().contains("file:///tmp/a%20b.png"));
+            }
+            let own = wallpaper_commands(p, &["kde".into()], &tools(&["plasma-apply-wallpaperimage", "feh"]));
+            assert_eq!((own.len(), own[0].program.as_str(), argv(&own[0])), (1, "plasma-apply-wallpaperimage", vec!["/tmp/a b.png"]));
+        }
+
+        #[test]
         fn the_desktops_own_tool_wins_and_a_missing_one_falls_back() {
             let p = Path::new("/tmp/a.png");
             let own = wallpaper_commands(p, &["sway".into()], &tools(&["swaymsg", "feh"]));
@@ -1792,6 +2032,21 @@ pub mod fileactions {
             assert_eq!(argv(&own[0])[..3], ["output", "*", "bg"]);
             let fallback = wallpaper_commands(p, &["sway".into()], &tools(&["feh"]));
             assert_eq!(fallback[0].program, "feh");
+        }
+
+        #[test]
+        fn xfce_gets_the_picture_on_every_screen_and_workspace() {
+            // (a picture can lie in a folder that is called like the setting)
+            let picture = Path::new("/backdrop/sea.png");
+            let cmds = wallpaper_commands(picture, &["xfce".into()], &tools(&["xfconf-query", "feh"]));
+            let [one] = &cmds[..] else { panic!("{cmds:?}") };
+            let listing = "/backdrop/screen0/monitoreDP-1/workspace0/color-style\n/backdrop/screen0/monitoreDP-1/workspace0/last-image\n\
+                /backdrop/screen0/monitorHDMI-1/workspace0/last-image\n/desktop-icons/style\n";
+            let all = for_every_xfce_screen(one, listing);
+            let names: Vec<&str> = all.iter().map(|c| argv(c)[3]).collect();
+            assert_eq!(names, ["/backdrop/screen0/monitoreDP-1/workspace0/last-image", "/backdrop/screen0/monitorHDMI-1/workspace0/last-image"]);
+            assert!(all.iter().all(|c| c.program == "xfconf-query" && argv(c)[4..] == ["-s", "/backdrop/sea.png"]), "{all:?}");
+            assert_eq!(for_every_xfce_screen(one, "/desktop-icons/style\n"), cmds, "nothing listed: as before");
         }
 
         #[test]
@@ -4483,7 +4738,26 @@ pub mod listing {
         }
     }
 
-    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    /// The name to show for `real_name`. A byte that is not text shows as `\u{FFFD}` and its code (`men\u{FFFD}FC.txt`): the list keeps
+    /// the selection by name, so two such files must not look the same, or a delete would take the wrong one.
+    fn shown_name(real_name: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+        use std::fmt::Write as _;
+        if let Some(text) = real_name.to_str() {
+            return text.into();
+        }
+        let mut shown = String::new();
+        for part in real_name.as_encoded_bytes().utf8_chunks() {
+            shown.push_str(part.valid());
+            for byte in part.invalid() {
+                let _ = write!(shown, "{}{byte:02X}", char::REPLACEMENT_CHARACTER);
+            }
+        }
+        shown.into()
+    }
+
+    pub(crate) fn entry_from(real_name: impl AsRef<std::ffi::OsStr>, meta: &std::fs::Metadata, link: bool) -> Entry {
+        let real_name = real_name.as_ref();
+        let name = shown_name(real_name);
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -4496,7 +4770,7 @@ pub mod listing {
         if meta.permissions().readonly() { attrs |= rf_core::entry::attrs::READONLY; }
         if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
         let mut e = Entry::new(
-            name,
+            &name,
             kind,
             if is_dir { 0 } else { meta.len() },
             to_ms(meta.modified()),
@@ -4504,6 +4778,12 @@ pub mod listing {
             attrs,
         );
         e.link = link;
+        // (the same metadata read as the size: issue 4512)
+        use std::os::unix::fs::PermissionsExt as _;
+        e.executable = meta.permissions().mode() & 0o111 != 0;
+        if matches!(name, std::borrow::Cow::Owned(_)) {
+            e.real_name = Some(real_name.to_os_string().into());
+        }
         e
     }
 
@@ -4536,7 +4816,7 @@ pub mod listing {
                 return Err(ListError::Cancelled);
             }
             let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
+            let name = de.file_name();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
             // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
             // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
@@ -4555,6 +4835,11 @@ pub mod listing {
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
+        // The watcher tells names as text. One that was not text does not say which file it is: the folder is listed again instead,
+        // or a file that changed would leave the list.
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(ListError::InvalidName);
+        }
         let path = dir.join(name);
         let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
         match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
@@ -4562,6 +4847,32 @@ pub mod listing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn files_whose_names_are_not_text_are_found_again() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("rf-listing-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [&b"caf\xe9.txt"[..], b"caf\xe8.txt", "café.txt".as_bytes()] {
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        list_dir(&dir, 100, &|| false, &mut |b| entries.extend(b)).unwrap();
+        let mut names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
+        names.sort();
+        assert_eq!(names, ["café.txt", "caf\u{FFFD}E8.txt", "caf\u{FFFD}E9.txt"], "two files never have the same name in the list");
+        for e in &entries {
+            let path = e.path_in(&dir);
+            assert_eq!(std::fs::read(&path).unwrap(), path.file_name().unwrap().as_bytes(), "{path:?}");
+            assert_eq!(e.real_name.is_some(), &*e.name != "café.txt");
+            assert_eq!(&*e.ext, "txt");
+        }
+        assert!(stat_entry(&dir, "caf\u{FFFD}.txt").is_err(), "the folder is listed again");
+        assert!(stat_entry(&dir, "café.txt").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(test)]
@@ -4701,6 +5012,14 @@ pub mod look {
         }
         /// Windows' codec reads these there; nothing here does.
         pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
+
+        /// Pictures stand still here: there is never one.
+        pub enum Animation {}
+        impl Animation {
+            pub fn open(_path: &Path) -> Option<Self> { None }
+            pub fn expected(&self) -> usize { 0 }
+            pub fn frames(&self, _max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> { std::iter::empty() }
+        }
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
@@ -5150,7 +5469,7 @@ pub mod organize {
     }
 
     #[derive(Debug, Clone, Default)]
-    pub struct UndoReport { pub restored: usize, pub failed: Vec<Failure> }
+    pub struct UndoReport { pub restored: usize, pub failed: Vec<Failure>, pub done: Record }
     pub fn undo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
     pub fn redo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
     pub fn scan(_root: &Path, _subfolders: bool, _classify: fn(&str) -> FileKind, _protected: &ProtectedPaths, _cancelled: &dyn Fn() -> bool) -> Vec<FileFact> {
@@ -5742,6 +6061,11 @@ pub mod recycle {
 pub mod rotate {
     // Turning pictures 90 degrees is rotate_image.rs's.
     pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
+
+    /// Whether to ask again a little later: only Windows keeps a picture that another program reads from being replaced.
+    pub fn is_busy(_: &anyhow::Error) -> bool {
+        false
+    }
 }
 
 pub mod runcmd {
@@ -5981,12 +6305,12 @@ pub mod shell {
     /// A file opened from here goes to the desktop's recent items (Home's Recent reads them).
     pub fn note_recent(path: &Path) { crate::recent::note(path) }
     pub fn records_recent(_path: &Path) -> bool { false }
-    /// The terminal chosen in Settings: a program's path or name, empty for the automatic one.
-    static TERMINAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    /// The terminal chosen in Settings: a program's path or name (empty for automatic), and optional custom arguments.
+    static TERMINAL: std::sync::Mutex<(String, Vec<String>)> = std::sync::Mutex::new((String::new(), Vec::new()));
 
-    /// Sets it. (The profile and the arguments are Windows Terminal's.)
-    pub fn set_terminal(program: &str, _profile: &str, _args: Vec<String>) {
-        *TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = program.trim().trim_matches('"').to_string();
+    /// Sets it. (The profile is Windows Terminal's; `args` are custom arguments expanded with `{folder}` on Linux.)
+    pub fn set_terminal(program: &str, _profile: &str, args: Vec<String>) {
+        *TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = (program.trim().trim_matches('"').to_string(), args);
     }
     pub fn wt_arguments_for(_profile: &str) -> String { String::new() }
     pub fn wt_folder_misplaced(_args: &[String]) -> bool { false }
@@ -6057,20 +6381,128 @@ pub mod shell {
         });
         Ok(())
     }
-    /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
-    /// then the common ones.
-    const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "xterm"];
+    /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's standard
+    /// wrappers first, then the common ones.
+    const TERMINALS: &[&str] = &[
+        "xdg-terminal-exec",
+        "x-terminal-emulator",
+        "ptyxis",
+        "kgx",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "mate-terminal",
+        "qterminal",
+        "lxterminal",
+        "cosmic-term",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "foot",
+        "tilix",
+        "terminator",
+        "rio",
+        "warp-terminal",
+        "xterm",
+    ];
 
-    /// The terminal to start: `$TERMINAL` when it is set and installed (the user's own choice), else the first of
-    /// [`TERMINALS`] that is. `installed` says whether a program is there (the tests give their own answer).
-    pub fn terminal_program(wanted: Option<&str>, installed: &dyn Fn(&str) -> bool) -> Option<String> {
+    /// Terminals associated with a desktop named in `XDG_CURRENT_DESKTOP`.
+    fn desktop_terminals(desktop: &str) -> &'static [&'static str] {
+        match desktop.trim().to_ascii_lowercase().as_str() {
+            "kde" => &["konsole"],
+            "gnome" | "ubuntu" | "unity" | "cinnamon" | "budgie" | "pantheon" | "pop" => &["ptyxis", "kgx", "gnome-terminal"],
+            "xfce" => &["xfce4-terminal"],
+            "mate" => &["mate-terminal"],
+            "lxqt" => &["qterminal"],
+            "lxde" => &["lxterminal"],
+            "cosmic" => &["cosmic-term"],
+            _ => &[],
+        }
+    }
+
+    /// The terminal to start: `$TERMINAL` when set and installed, then `xdg-terminal-exec` / `x-terminal-emulator`, then the current
+    /// desktop's own terminal(s), then the first of [`TERMINALS`] that is installed.
+    pub fn terminal_program_for_desktop(wanted: Option<&str>, desktop: Option<&str>, installed: &dyn Fn(&str) -> bool) -> Option<String> {
         let wanted = wanted.map(str::trim).filter(|w| !w.is_empty());
         if let Some(w) = wanted
             && installed(w)
         {
             return Some(w.to_string());
         }
+        for wrapper in ["xdg-terminal-exec", "x-terminal-emulator"] {
+            if installed(wrapper) {
+                return Some(wrapper.to_string());
+            }
+        }
+        if let Some(desktop) = desktop {
+            for entry in desktop.split(':').filter(|d| !d.trim().is_empty()) {
+                for term in desktop_terminals(entry) {
+                    if installed(term) {
+                        return Some((*term).to_string());
+                    }
+                }
+            }
+        }
         TERMINALS.iter().find(|t| installed(t)).map(|t| t.to_string())
+    }
+
+    /// The terminal to start: `$TERMINAL` when it is set and installed (the user's own choice), else the first of
+    /// [`TERMINALS`] that is. `installed` says whether a program is there (the tests give their own answer).
+    pub fn terminal_program(wanted: Option<&str>, installed: &dyn Fn(&str) -> bool) -> Option<String> {
+        terminal_program_for_desktop(wanted, None, installed)
+    }
+
+    fn is_installed(p: &str) -> bool {
+        if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) }
+    }
+
+    /// Resolves the automatic terminal using `$TERMINAL`, `$XDG_CURRENT_DESKTOP`, [`TERMINALS`], and finally any extra discovered
+    /// terminal (e.g. from `.desktop` files).
+    pub(crate) fn automatic_terminal_with_list(extra: &[crate::terminals::Terminal]) -> Option<String> {
+        let wanted = std::env::var("TERMINAL").ok();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        terminal_program_for_desktop(wanted.as_deref(), desktop.as_deref(), &is_installed)
+            .or_else(|| extra.first().map(|t| t.exe.to_string_lossy().into_owned()))
+    }
+
+    /// Resolves `(program_to_exec, arg_kind)` for `program`.
+    ///
+    /// For normal terminals (including ones chosen outside `$PATH` such as `/opt/my/kitty`), the program to run stays as chosen and
+    /// the canonical file name only decides which flags are used. For Debian `.wrapper` scripts (such as
+    /// `x-terminal-emulator -> /usr/bin/gnome-terminal.wrapper`, which implement xterm's `-e` and drop native flags like
+    /// `--working-directory` and `--`), this unwraps to the sibling real binary (or the stripped name on `$PATH`) when present, and
+    /// otherwise keeps the `.wrapper` name so it receives xterm-compatible arguments.
+    fn resolve_terminal_launch(program: &str) -> (String, String) {
+        let located = if program.contains('/') {
+            PathBuf::from(program)
+        } else if let Some(path) = std::env::var_os("PATH") {
+            std::env::split_paths(&path)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(program))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from(program))
+        } else {
+            PathBuf::from(program)
+        };
+        let resolved = std::fs::canonicalize(&located).unwrap_or(located);
+        let resolved_name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or(program);
+        if let Some(stripped) = resolved_name.strip_suffix(".wrapper") {
+            let sibling = resolved.with_file_name(stripped);
+            if sibling.is_file() {
+                return (sibling.to_string_lossy().into_owned(), stripped.to_string());
+            }
+            if crate::on_path(stripped) {
+                return (stripped.to_string(), stripped.to_string());
+            }
+        }
+        (program.to_string(), resolved_name.to_string())
+    }
+
+    /// Replaces `{folder}` in each custom argument with `dir`.
+    pub fn expand_terminal_args(args: &[String], dir: &Path) -> Vec<String> {
+        let d = dir.to_string_lossy();
+        args.iter().map(|a| a.replace("{folder}", d.as_ref())).collect()
     }
 
     /// How a terminal is told to open in `dir`: the arguments that name the folder, for the ones that do not keep the
@@ -6078,23 +6510,25 @@ pub mod shell {
     /// A program we know nothing special about gets none: it is started in the folder and opens there.
     pub fn terminal_args(program: &str, dir: &Path) -> Vec<String> {
         let d = dir.to_string_lossy().into_owned();
-        match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
-            "gnome-terminal" | "xfce4-terminal" => vec!["--working-directory".into(), d],
-            "konsole" => vec!["--workdir".into(), d],
+        let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program);
+        match name {
+            "xdg-terminal-exec" => vec![format!("--dir={d}")],
+            "gnome-terminal" | "xfce4-terminal" | "ptyxis" | "kgx" | "alacritty" | "foot" | "tilix" | "terminator" | "mate-terminal" | "rio" => {
+                vec!["--working-directory".into(), d]
+            }
+            "ghostty" | "lxterminal" => vec![format!("--working-directory={d}")],
+            "konsole" | "qterminal" => vec!["--workdir".into(), d],
             "wezterm" => vec!["start".into(), "--cwd".into(), d],
             "kitty" => vec!["--directory".into(), d],
-            "alacritty" => vec!["--working-directory".into(), d],
-            "foot" => vec!["--working-directory".into(), d],
             _ => Vec::new(),
         }
     }
 
-    /// `argv` as a command line that runs it in the terminal `program`: what a `.desktop` file with `Terminal=true` asks for (vim,
-    /// htop). Started by itself such a program has no screen and ends at once.
-    pub fn terminal_command(program: &str, argv: Vec<String>) -> Vec<String> {
-        let before: &[&str] = match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
-            "gnome-terminal" => &["--"],
-            "xfce4-terminal" => &["-x"],
+    fn terminal_command_for(program: &str, kind: &str, argv: Vec<String>) -> Vec<String> {
+        let name = Path::new(kind).file_name().and_then(|n| n.to_str()).unwrap_or(kind);
+        let before: &[&str] = match name {
+            "gnome-terminal" | "ptyxis" | "kgx" | "xdg-terminal-exec" => &["--"],
+            "xfce4-terminal" | "terminator" | "mate-terminal" => &["-x"],
             "wezterm" => &["start", "--"],
             "kitty" | "foot" => &[],
             _ => &["-e"],
@@ -6102,9 +6536,24 @@ pub mod shell {
         std::iter::once(program).chain(before.iter().copied()).map(String::from).chain(argv).collect()
     }
 
+    /// `argv` as a command line that runs it in the terminal `program`: what a `.desktop` file with `Terminal=true` asks for (vim,
+    /// htop). Started by itself such a program has no screen and ends at once.
+    pub fn terminal_command(program: &str, argv: Vec<String>) -> Vec<String> {
+        terminal_command_for(program, program, argv)
+    }
+
     /// [`terminal_command`] with the terminal of this computer.
     pub fn in_terminal(argv: Vec<String>) -> anyhow::Result<Vec<String>> {
-        Ok(terminal_command(&this_terminal()?, argv))
+        let (chosen, custom_args) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // When the user configured a custom command with arguments (e.g. `flatpak run ...` or `sh -c ...`), avoid appending `-e`.
+        let program = if !chosen.is_empty() && custom_args.is_empty() && is_installed(&chosen) {
+            chosen
+        } else {
+            let extra = crate::terminals::peek().0;
+            automatic_terminal_with_list(&extra).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?
+        };
+        let (exec, kind) = resolve_terminal_launch(&program);
+        Ok(terminal_command_for(&exec, &kind, argv))
     }
 
     /// The terminal `chosen` in Settings when it is here (settings brought from Windows can name `cmd.exe`), else [`terminal_program`].
@@ -6112,27 +6561,22 @@ pub mod shell {
         if !chosen.is_empty() && installed(chosen) { Some(chosen.to_string()) } else { terminal_program(variable, installed) }
     }
 
-    fn this_terminal() -> anyhow::Result<String> {
-        let chosen = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let installed = |p: &str| if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) };
-        wanted_terminal(&chosen, std::env::var("TERMINAL").ok().as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))
-    }
-
     pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
-        let program = this_terminal()?;
-        let mut child = std::process::Command::new(&program)
-            .args(terminal_args(&program, dir))
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("{program}: {e}"))?;
-        // reaped on a thread of its own, so a terminal that stays open is no zombie of this window
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        let (chosen, custom_args) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (program, args) = if !chosen.is_empty() && is_installed(&chosen) {
+            if !custom_args.is_empty() {
+                (chosen, expand_terminal_args(&custom_args, dir))
+            } else {
+                let (exec, kind) = resolve_terminal_launch(&chosen);
+                (exec, terminal_args(&kind, dir))
+            }
+        } else {
+            let extra = crate::terminals::peek().0;
+            let program = automatic_terminal_with_list(&extra).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+            let (exec, kind) = resolve_terminal_launch(&program);
+            (exec, terminal_args(&kind, dir))
+        };
+        spawn_detached(Path::new(&program), args, Some(dir))
     }
     pub fn open_terminal_admin(_dir: &Path) -> anyhow::Result<()> {
         anyhow::bail!("open_terminal_admin not implemented on Linux yet")
@@ -6207,22 +6651,31 @@ pub mod shell {
         }
 
 
+        static TERMINAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         #[test]
         fn a_program_is_run_in_each_terminal_its_own_way() {
             let of = |terminal| terminal_command(terminal, vec!["vim".into(), "/a b.txt".into()]).join("|");
             assert_eq!(of("gnome-terminal"), "gnome-terminal|--|vim|/a b.txt");
+            assert_eq!(of("ptyxis"), "ptyxis|--|vim|/a b.txt");
             assert_eq!(of("/usr/bin/konsole"), "/usr/bin/konsole|-e|vim|/a b.txt");
             assert_eq!(of("xfce4-terminal"), "xfce4-terminal|-x|vim|/a b.txt");
+            assert_eq!(of("terminator"), "terminator|-x|vim|/a b.txt");
+            assert_eq!(of("qterminal"), "qterminal|-e|vim|/a b.txt");
+            assert_eq!(of("ghostty"), "ghostty|-e|vim|/a b.txt");
             assert_eq!(of("wezterm"), "wezterm|start|--|vim|/a b.txt");
             assert_eq!(of("kitty"), "kitty|vim|/a b.txt");
+            assert_eq!(of("xdg-terminal-exec"), "xdg-terminal-exec|--|vim|/a b.txt");
+            assert_eq!(of("/usr/bin/gnome-terminal.wrapper"), "/usr/bin/gnome-terminal.wrapper|-e|vim|/a b.txt");
             assert_eq!(of("x-terminal-emulator"), "x-terminal-emulator|-e|vim|/a b.txt");
         }
 
         #[test]
         fn the_terminal_chosen_in_settings_comes_first() {
+            let _guard = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let there = |p: &str| matches!(p, "/opt/my term" | "kitty" | "konsole");
-            super::set_terminal(" \"/opt/my term\" ", "", Vec::new());
-            assert_eq!(*super::TERMINAL.lock().unwrap(), "/opt/my term");
+            super::set_terminal(" \"/opt/my term\" ", "", vec!["--dir".into(), "{folder}".into()]);
+            assert_eq!(*super::TERMINAL.lock().unwrap(), ("/opt/my term".to_string(), vec!["--dir".into(), "{folder}".into()]));
             super::set_terminal("", "", Vec::new());
             assert_eq!(super::wanted_terminal("/opt/my term", Some("kitty"), &there).as_deref(), Some("/opt/my term"));
             assert_eq!(super::wanted_terminal("cmd.exe", Some("kitty"), &there).as_deref(), Some("kitty"), "a choice made on Windows");
@@ -6239,6 +6692,11 @@ pub mod shell {
             assert_eq!(terminal_program(None, &there).as_deref(), Some("konsole"));
             // the desktop's own comes before the rest of the list
             assert_eq!(terminal_program(None, &|p| p == "xterm" || p == "x-terminal-emulator").as_deref(), Some("x-terminal-emulator"));
+            assert_eq!(terminal_program(None, &|p| p == "x-terminal-emulator" || p == "xdg-terminal-exec").as_deref(), Some("xdg-terminal-exec"));
+            assert_eq!(terminal_program_for_desktop(None, Some("KDE"), &|p| p == "gnome-terminal" || p == "konsole").as_deref(), Some("konsole"));
+            assert_eq!(terminal_program_for_desktop(None, Some("ubuntu:GNOME"), &|p| p == "konsole" || p == "ptyxis" || p == "gnome-terminal").as_deref(), Some("ptyxis"));
+            assert_eq!(terminal_program_for_desktop(Some("kitty"), Some("KDE"), &|p| p == "kitty" || p == "konsole").as_deref(), Some("kitty"));
+            assert_eq!(terminal_program_for_desktop(None, Some("KDE"), &|p| p == "x-terminal-emulator" || p == "konsole").as_deref(), Some("x-terminal-emulator"));
             assert_eq!(terminal_program(Some("konsole"), &|_| false), None);
         }
 
@@ -6246,7 +6704,16 @@ pub mod shell {
         fn the_folder_is_named_the_way_each_terminal_takes_it() {
             let d = Path::new("/tmp/a folder");
             assert_eq!(terminal_args("gnome-terminal", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("xdg-terminal-exec", d), ["--dir=/tmp/a folder"]);
+            assert_eq!(terminal_args("/usr/bin/gnome-terminal.wrapper", d), Vec::<String>::new());
+            assert_eq!(terminal_args("ptyxis", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("kgx", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("tilix", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("terminator", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("ghostty", d), ["--working-directory=/tmp/a folder"]);
+            assert_eq!(terminal_args("lxterminal", d), ["--working-directory=/tmp/a folder"]);
             assert_eq!(terminal_args("/usr/bin/konsole", d), ["--workdir", "/tmp/a folder"]);
+            assert_eq!(terminal_args("qterminal", d), ["--workdir", "/tmp/a folder"]);
             assert_eq!(terminal_args("wezterm", d), ["start", "--cwd", "/tmp/a folder"]);
             assert_eq!(terminal_args("alacritty", d), ["--working-directory", "/tmp/a folder"]);
             // a terminal we know nothing special about opens where it is started
@@ -6254,7 +6721,63 @@ pub mod shell {
         }
 
         #[test]
+        fn custom_arguments_expand_folder_placeholder() {
+            let d = Path::new("/tmp/my folder");
+            let args = vec!["--directory".into(), "{folder}".into(), "--working-directory={folder}".into(), "--hold".into()];
+            assert_eq!(
+                expand_terminal_args(&args, d),
+                vec!["--directory", "/tmp/my folder", "--working-directory=/tmp/my folder", "--hold"]
+            );
+        }
+
+        #[test]
+        fn in_terminal_keeps_path_outside_path_and_unwraps_debian_wrapper() {
+            let _guard = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let d = scratch("in-terminal-path");
+            let make_exec = |name: &str| {
+                let p = d.join(name);
+                std::fs::write(&p, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            let kitty = make_exec("kitty");
+            let kitty_link = d.join("my-term");
+            std::os::unix::fs::symlink(&kitty, &kitty_link).unwrap();
+            let real_gnome = make_exec("gnome-terminal");
+            let wrapper = make_exec("gnome-terminal.wrapper");
+            let x_term = d.join("x-terminal-emulator");
+            std::os::unix::fs::symlink(&wrapper, &x_term).unwrap();
+            let only_wrapper = make_exec("only.wrapper");
+
+            let old = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            super::set_terminal(kitty.to_str().unwrap(), "", Vec::new());
+            assert_eq!(in_terminal(vec!["htop".into()]).unwrap(), [kitty.to_str().unwrap(), "htop"]);
+            super::set_terminal(kitty_link.to_str().unwrap(), "", Vec::new());
+            assert_eq!(in_terminal(vec!["htop".into()]).unwrap(), [kitty_link.to_str().unwrap(), "htop"]);
+
+            let expected_gnome = std::fs::canonicalize(&real_gnome).unwrap();
+            assert_eq!(
+                resolve_terminal_launch(x_term.to_str().unwrap()),
+                (expected_gnome.to_string_lossy().into_owned(), "gnome-terminal".to_string())
+            );
+            super::set_terminal(x_term.to_str().unwrap(), "", Vec::new());
+            assert_eq!(
+                in_terminal(vec!["vim".into(), "/a.txt".into()]).unwrap(),
+                [expected_gnome.to_str().unwrap(), "--", "vim", "/a.txt"]
+            );
+
+            super::set_terminal(only_wrapper.to_str().unwrap(), "", Vec::new());
+            assert_eq!(
+                in_terminal(vec!["vim".into()]).unwrap(),
+                [only_wrapper.to_str().unwrap(), "-e", "vim"]
+            );
+            *TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = old;
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
         fn open_terminal_starts_it_in_the_folder() {
+            let _guard = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let d = scratch("terminal");
             let dir = d.join("work");
             std::fs::create_dir_all(&dir).unwrap();
@@ -6263,7 +6786,7 @@ pub mod shell {
             std::fs::write(&script, format!("#!/bin/sh\nprintf \"%s|%s\\n\" \"$PWD\" \"$*\" > {}\n", mark.display())).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let old = std::env::var_os("TERMINAL");
-            // SAFETY: this test is the only one that sets TERMINAL, and it puts back what was there before it ends
+            // SAFETY: TERMINAL_TEST_LOCK serializes tests touching TERMINAL and restores it before exit
             unsafe { std::env::set_var("TERMINAL", &script) };
             open_terminal(&dir).unwrap();
             let mut text = String::new();
@@ -6285,6 +6808,32 @@ pub mod shell {
             assert_eq!(args, format!("--working-directory {}", dir.display()));
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        #[test]
+        fn open_terminal_runs_custom_command_with_folder() {
+            let _guard = TERMINAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let d = scratch("terminal-custom");
+            let dir = d.join("my work");
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = d.join("out.txt");
+            let prog = recorder(&d, &out);
+            let old = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            super::set_terminal(prog.to_str().unwrap(), "", vec!["--new-tab".into(), "--cwd={folder}".into(), "{folder}".into()]);
+            open_terminal(&dir).unwrap();
+            let got = wait_for(&out);
+            *TERMINAL.lock().unwrap_or_else(|e| e.into_inner()) = old;
+            let lines: Vec<&str> = got.lines().collect();
+            assert_eq!(
+                lines,
+                [
+                    std::fs::canonicalize(&dir).unwrap().to_str().unwrap(),
+                    "--new-tab",
+                    &format!("--cwd={}", dir.display()),
+                    dir.to_str().unwrap(),
+                ]
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     pub fn is_inalterm(_program: &str) -> bool { false }
@@ -6303,6 +6852,10 @@ pub mod single_instance {
     }
 
     pub struct InstanceGuard;
+    impl InstanceGuard {
+        /// Whether this process holds the single-instance slot (rf-win's fallback beside a copy that does not answer is not made here).
+        pub fn is_owner(&self) -> bool { true }
+    }
     pub struct Presence;
 
     pub fn session_id() -> u32 { 0 }
@@ -6822,6 +7375,7 @@ pub mod window {
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_no_transitions(_hwnd: isize) {}
+    pub fn set_title(_hwnd: isize, _title: &str) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
     // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
@@ -6830,6 +7384,7 @@ pub mod window {
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}
     pub fn set_owner(_hwnd: isize, _owner: isize) {}
+    pub fn show_without_cloaked_owner(_hwnd: isize) -> bool { false }
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}
@@ -6854,4 +7409,5 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+    pub fn in_sight(_hwnd: isize) -> bool { true }
 }

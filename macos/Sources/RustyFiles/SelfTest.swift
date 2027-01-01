@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import os
 
 /// Development aid (RF_SELFTEST): the file operation engine and its undo, run for real in a
@@ -27,6 +28,14 @@ enum SelfTest {
         try? Data(repeating: 7, count: 3_000_000).write(to: a.appendingPathComponent("big.bin"))
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
         let um = FileUndo.shared.manager
+
+        do {
+            let pin = SidebarView.Item(kind: .pinned, title: "Pin", icon: "folder", url: root)
+            let row = SidebarView.Item(kind: .tree, title: "Tree", icon: "folder", url: root)
+            check(SidebarListView.pinnedTreeIndex([pin, row], target: root, followTree: true) == 1, "prefer tree over pin")
+            check(SidebarListView.pinnedTreeIndex([pin, row], target: root, followTree: false) == nil, "keep pin when follow is off")
+            check(SidebarListView.pinnedTreeIndex([pin], target: root, followTree: true) == nil, "pin fallback")
+        }
 
         let sidebarOrder = AppSettings.defaultSidebarSectionOrder
         check(AppSettings.normalizedSidebarSectionOrder([]) == sidebarOrder,
@@ -1359,7 +1368,35 @@ enum SelfTest {
             check([big, there, named].map(bytes) == [-1, -1, size], "redos asked for while an undo runs are done after it, in their order")
             um.removeAllActions()
             _ = hdiutil(["detach", "-force", volume.path])
-            done()
+            ejectSelected(root, then: done)
+        }
+    }
+
+    /// ⌘E ejects the disk selected in the list, not only the one the folder shown is on.
+    private static func ejectSelected(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("eject"), volume = dir.appendingPathComponent("disk"), image = root.appendingPathComponent("eject.dmg")
+        try? FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFEJECT", image.path]),
+              hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
+            check(false, "a test disk image mounts")
+            return done()
+        }
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(next) } }
+        later {
+            check(wc.ejectableVolume() == nil, "a folder on the startup disk has nothing to eject")
+            wc.list.selectAllItems()
+            check(wc.ejectableVolume()?.lastPathComponent == "disk", "⌘E ejects the disk selected (got \(wc.ejectableVolume()?.path ?? "-"))")
+            wc.navigate(to: volume)
+            later {
+                check(wc.ejectableVolume()?.lastPathComponent == "disk", "⌘E ejects the disk of the folder shown")
+                wc.close()
+                // (the window's watch lets go of the disk first)
+                later {
+                    _ = hdiutil(["detach", volume.path])
+                    done()
+                }
+            }
         }
     }
 
@@ -1548,8 +1585,48 @@ enum SelfTest {
                 after(1) {
                     check(wc.list.displayedFolder?.rowOf(name: "a.txt") != nil, "a folder that got access shows its files when the app comes to the front")
                     wc.close()
-                    done()
+                    sharedSort(root, then: done)
                 }
+            }
+        }
+    }
+
+    /// With "Remember the sort order" on, a sort chosen in one pane shows in the other one at once.
+    private static func sharedSort(_ root: URL, then done: @escaping () -> Void) {
+        let dirs = ["sort-one", "sort-two"].map { root.appendingPathComponent($0) }
+        for d in dirs {
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            for f in ["a.txt", "b.txt"] { FileManager.default.createFile(atPath: d.appendingPathComponent(f).path, contents: Data("1".utf8)) }
+        }
+        let d = UserDefaults.standard, keys = ["rememberSort", "sortScope", "syncLayout", "folderSorts", "sortKey", "descending"], was = keys.map { d.object(forKey: $0) }
+        let grouped = withoutGroups()
+        for k in keys { d.removeObject(forKey: k) }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.toggleDualPane(nil)
+        wc.navigate(to: dirs[0])
+        let left = wc.leftList, right = wc.rightList
+        func firsts() -> [String?] { [left, right].map { $0.folder?.item(row: 0)?.name } }
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated(next) } }
+        later {
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "a.txt"], "a sort that is not remembered stays in its pane (got \(firsts()))")
+            left.sort(by: .name, ascending: true)
+            d.set(true, forKey: "rememberSort")
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "b.txt"] && !right.ascending, "a sort remembered for the folder shows in both panes (got \(firsts()))")
+            right.sort(by: .name, ascending: true)
+            check(firsts() == ["a.txt", "a.txt"] && left.ascending, "and from the other pane too (got \(firsts()))")
+            wc.navigate(to: dirs[1])
+            later {
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "a.txt"], "a pane with another folder keeps that folder's sort (got \(firsts()))")
+                d.set("all", forKey: "sortScope")
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "b.txt"], "a sort remembered for every folder shows in a pane with another folder (got \(firsts()))")
+                wc.close()
+                for (k, v) in zip(keys, was) { if let v { d.set(v, forKey: k) } else { d.removeObject(forKey: k) } }
+                grouped()
+                done()
             }
         }
     }
@@ -1572,7 +1649,7 @@ enum SelfTest {
                 MainActor.assumeIsolated {
                     check(w.window == nil, "a closed window goes from memory")
                     check(w.left == nil && w.right == nil, "a closed window's two panes go from memory")
-                    archiveWork(root, then: done)
+                    archiveWork(root) { staysAwake(then: done) }
                 }
             }
         }
@@ -1636,6 +1713,49 @@ enum SelfTest {
         }
     }
 
+    /// The Mac is kept from idle sleep while an operation works, and only then (asked of macOS, not of the app).
+    private static func staysAwake(then done: @escaping () -> Void) {
+        func held() -> Bool {
+            var all: Unmanaged<CFDictionary>?
+            guard IOPMCopyAssertionsByProcess(&all) == kIOReturnSuccess, let byProcess = all?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+            return (byProcess[NSNumber(value: getpid())] ?? []).contains { ($0["AssertName"] as? String)?.contains("rustyfiles is working") == true }
+        }
+        func becomes(_ on: Bool) async -> Bool {
+            let end = Date().addingTimeInterval(3)
+            while held() != on, Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+            return held() == on
+        }
+        Task { @MainActor in
+            let card = StatusCenter.shared.add(title: "awake", folder: nil, cancel: nil)
+            card.pause = { _ in }
+            try? await Task.sleep(for: .milliseconds(300))
+            check(!held(), "an operation with nothing measured yet lets the Mac sleep")
+            card.update(done: 1, total: 10)
+            var ok = await becomes(true)
+            check(ok, "one that works keeps the Mac awake")
+            card.setPaused(true)
+            ok = await becomes(false)
+            check(ok, "a paused one lets it sleep")
+            card.setPaused(false)
+            ok = await becomes(true)
+            check(ok, "resumed it keeps it awake again")
+            // what the add-on says of a download, as its loop passes it on
+            for (what, status) in [("paused in the add-on", ["status": "paused"]),
+                                   ("that has finished and only seeds", ["status": "active", "hdSeeding": true])] as [(String, [String: Any])] {
+                card.setResting(HyperDownload.rests(status))
+                let slept = await becomes(false)
+                card.setResting(HyperDownload.rests(["status": "active", "hdSeeding": false]))
+                let woke = await becomes(true)
+                check(slept && woke && !card.isPaused, "a download \(what) lets it sleep, one that goes on does not (\(slept), \(woke))")
+            }
+            card.succeed()
+            ok = await becomes(false)
+            check(ok, "one that has ended lets it sleep")
+            StatusCenter.shared.clearFinished()
+            done()
+        }
+    }
+
     /// 17. a right-click in the Name column past the end of a name opens the folder's menu, as
     /// on empty space; on the name itself, the item's menu.
     private static func besideName(_ root: URL, then done: @escaping () -> Void) {
@@ -1659,9 +1779,44 @@ enum SelfTest {
                 check(!menu(atX: col.minX + 40).contains(String(localized: "Disk usage")),
                       "a right-click on a name opens the item's menu")
                 wc.close()
+                tabHistory(root)
                 done()
             }
         }
+    }
+
+    /// "Continue where you left off" keeps where each tab was before and the tabs closed.
+    private static func tabHistory(_ root: URL) {
+        let dirs = ["a", "b", "c"].map { root.appendingPathComponent("tab-history").appendingPathComponent($0, isDirectory: true) }
+        for d in dirs { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        func name(_ w: BrowserWindowController) -> String { w.current.lastPathComponent }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.navigate(to: dirs[1])
+        wc.navigate(to: dirs[2])
+        wc.goBack(nil)
+        wc.openTab(dirs[0], activate: true)
+        wc.closeTab(nil)
+        let saved = (try? JSONEncoder().encode(wc.session)).flatMap { try? JSONDecoder().decode(Sessions.Window.self, from: $0) }
+        wc.close()
+        guard let saved else { return check(false, "a session with its history is written and read") }
+        let again = BrowserWindowController(url: root)
+        again.restore(saved.tabs, active: saved.active, history: saved)
+        let opened = name(again)
+        again.goBack(nil)
+        let before = name(again)
+        again.goForward(nil)
+        again.goForward(nil)
+        check([opened, before, name(again)] == ["b", "a", "c"], "a tab opened again goes Back and Forward to where it was (got \(opened), \(before), \(name(again)))")
+        again.reopenClosedTab(nil)
+        check(again.tabURLs.count == 2 && again.tabURLs.last?.lastPathComponent == "a", "⇧⌘T brings back a tab closed before the start")
+        // the first tab's folder is gone: the second keeps its own history
+        let gone = Sessions.Window(tabs: [dirs[0].path + "-gone", dirs[1].path], active: 0, back: [[dirs[0].path], [dirs[2].path]])
+        again.restore(gone.tabs, active: 0, history: gone)
+        again.goBack(nil)
+        check(name(again) == "c", "a tab left out takes its own history with it (got \(name(again)))")
+        again.close()
+        let old = try? JSONDecoder().decode([Sessions.Window].self, from: Data(#"[{"tabs":["/"],"active":0}]"#.utf8))
+        check(old?.first?.tabs == ["/"], "a session written before there was a history still opens")
     }
 
     /// tags show as dots beside the name while the Tags column is off, at once when given from the
@@ -2754,8 +2909,76 @@ enum SelfTest {
         }
     }
 
+    private static func renameCaret(_ root: URL, then finish: @escaping () -> Void) {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "renameKeepCaret")
+        defaults.set(false, forKey: "renameKeepCaret")
+        let restore = withoutGroups()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let original = "01_Report.csv", next = "02_QA.csv"
+        for file in [original, next] { fm.createFile(atPath: root.appendingPathComponent(file).path, contents: Data(file.utf8)) }
+        let (list, window) = dropList(root, .details)
+        func end() { window.orderOut(nil); restore(); defaults.set(previous, forKey: "renameKeepCaret"); finish() }
+        guard let folder = list.folder else { check(false, "test folder"); return end() }
+        list.sortKey = .name
+        list.ascending = true
+        list.show(folder, at: root, selecting: [original])
+        list.beginRename()
+        func arrow(_ down: Bool) {
+            guard let editor = window.firstResponder as? NSTextView, let field = list.nameField(list.selectedRows.first ?? 0, make: false) else {
+                check(false, "field editor available"); return
+            }
+            let action = down ? #selector(NSResponder.moveDown(_:)) : #selector(NSResponder.moveUp(_:))
+            _ = list.control(field, textView: editor, doCommandBy: action)
+        }
+        func caret(_ at: Int) -> Bool {
+            (window.firstResponder as? NSTextView)?.selectedRange() == NSRange(location: at, length: 0)
+        }
+        if let editor = window.firstResponder as? NSTextView, let field = list.nameField(list.selectedRows.first ?? 0, make: false) {
+            check(!list.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))), "leave arrows to the editor when disabled")
+        }
+        defaults.set(true, forKey: "renameKeepCaret")
+        arrow(false)
+        check(caret(0) && list.selectedNames == [original], "Up collapses the selection")
+        (window.firstResponder as? NSTextView)?.setSelectedRange(NSRange(location: 3, length: 0))
+        arrow(true)
+        check(caret(3) && list.selectedNames == [next], "Down preserves caret")
+        arrow(true)
+        check(caret(3) && list.selectedNames == [next], "last row does not wrap")
+        arrow(false)
+        check(caret(3) && list.selectedNames == [original], "Up preserves caret")
+        let fromEnd = FileListController.RenamePosition(original, utf16: 7, directory: false, fromEnd: true)
+        check(fromEnd.offset(in: next, directory: false) == 3, "count from the end of the stem")
+        let unicode = FileListController.RenamePosition("👩‍💻한.csv", utf16: 5, directory: false, fromEnd: false)
+        check(unicode.offset(in: "가나.txt", directory: false) == 1, "composed characters")
+        list.onReload = { [weak list] names, rename in
+            guard let list, let current = try? Folder.open(path: root.path, column: .name, ascending: true, foldersFirst: true, showHidden: false) else { return }
+            list.show(current, at: root, selecting: names)
+            list.focus()
+            if rename { list.beginRename() }
+        }
+        (window.firstResponder as? NSTextView)?.setSelectedRange(NSRange(location: 0, length: 2))
+        (window.firstResponder as? NSTextView)?.insertText("99", replacementRange: NSRange(location: NSNotFound, length: 0))
+        check(caret(2), "caret after typing")
+        arrow(true)
+        // (not `pump`: the rename's end comes over the main queue, which does not run again inside the block this test runs in)
+        func wait(_ tries: Int) {
+            if (list.isRenaming && list.selectedNames == [next]) || tries == 0 {
+                check(caret(2) && list.selectedNames == [next] && fm.fileExists(atPath: root.appendingPathComponent("99_Report.csv").path),
+                      "renaming and re-sorting keeps the intended next file")
+                return end()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { wait(tries - 1) } }
+        }
+        wait(60)
+    }
+
     /// The rows change while a name is being edited: the file now in that row got the name.
     private static func renameTarget(_ root: URL, then done: @escaping () -> Void) {
+        renameCaret(root.appendingPathComponent("rename-caret")) { renameTargetRest(root, then: done) }
+    }
+    private static func renameTargetRest(_ root: URL, then done: @escaping () -> Void) {
         let dir = root.appendingPathComponent("rename-target"), fm = FileManager.default, grouped = withoutGroups()
         func names() -> [String] { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted() }
         /// `files`, with "mine.md" typed as the new name of `file` and not yet confirmed.
@@ -2802,7 +3025,7 @@ enum SelfTest {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for f in ["a.txt", "taken.txt"] { fm.createFile(atPath: dir.appendingPathComponent(f).path, contents: Data("a".utf8)) }
         @MainActor func next(_ cases: ArraySlice<(ViewMode, String, String)>) {
-            guard let (mode, name, what) = cases.first else { grouped(); return done() }
+            guard let (mode, name, what) = cases.first else { grouped(); return clickRename(dir, then: done) }
             let (list, window) = dropList(dir, mode)
             var error: String?
             list.onError = { error = $0 }
@@ -2825,6 +3048,60 @@ enum SelfTest {
         }
         next([(.details, "a/b.txt", "a name with a slash"), (.columns, String(repeating: "x", count: 300) + ".txt", "a name that is too long"),
               (.tiles, "taken.txt", "another file's name")])
+    }
+
+    /// A slow second click on the name of the item selected renames it in the grid layouts too.
+    private static func clickRename(_ dir: URL, then done: @escaping () -> Void) {
+        // (the test's app is not in front, so no window of it has the keyboard)
+        final class KeyWindow: NSWindow { override var isKeyWindow: Bool { true } }
+        // the first item is a folder: opening it opens no other program
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        @MainActor func next(_ modes: ArraySlice<ViewMode>) {
+            guard let mode = modes.first else { return done() }
+            let (list, plain) = dropList(dir, mode)
+            let window = KeyWindow(contentRect: plain.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = list.card
+            window.orderBack(nil)
+            list.card.layoutSubtreeIfNeeded()
+            window.makeFirstResponder(list.tiles)
+            var opened = 0
+            list.onOpenFolder = { _ in opened += 1 }
+            /// A click on the first item's name, or on its picture; `then` a moment later, with whether its name is edited.
+            @MainActor func click(name: Bool, times: Int = 1, then: @escaping @MainActor (Bool) -> Void) {
+                guard let tile = (list.tiles.item(at: IndexPath(item: 0, section: 0)) as? TileItem)?.tile else { return then(false) }
+                let label = tile.label, text = label.cell?.cellSize(forBounds: label.bounds) ?? .zero
+                let p = name ? label.convert(NSPoint(x: label.alignment == .center ? label.bounds.midX : text.width / 2, y: text.height / 2), to: nil)
+                    : tile.picture.convert(NSPoint(x: tile.picture.bounds.midX, y: tile.picture.bounds.midY), to: nil)
+                for count in 1...times {
+                    let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
+                        NSEvent.mouseEvent(with: $0, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 0, clickCount: count, pressure: 1)
+                    }
+                    // through the window, as a click comes: to the tile under it, and from there to the grid
+                    NSApp.postEvent(events[1], atStart: false)
+                    window.sendEvent(events[0])
+                    while let up = window.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .eventTracking, dequeue: true) { window.sendEvent(up) }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval + 0.3) { MainActor.assumeIsolated { then(list.isRenaming) } }
+            }
+            click(name: true) { first in
+                let picked = list.selectedNames.count == 1
+                click(name: false) { picture in
+                    click(name: true, times: 2) { double in
+                        check(opened == 1 && !double, "\(mode): a double click on the name of the item selected opens it and does not rename (opened \(opened))")
+                        click(name: true) { second in
+                            check(picked && !first && !picture && second,
+                                  "\(mode): a second click on a name renames (first click \(first), on the picture \(picture), second \(second))")
+                            window.orderOut(nil)
+                            plain.orderOut(nil)
+                            next(modes.dropFirst())
+                        }
+                    }
+                }
+            }
+        }
+        next([.tiles, .cards, .list])
     }
 
     /// The keys that edit text stay with a name being edited: as menu shortcuts they came to the files first, and

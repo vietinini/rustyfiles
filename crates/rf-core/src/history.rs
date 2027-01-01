@@ -53,7 +53,11 @@ impl Location {
         let s = s.trim().trim_matches('"').trim_end_matches('\\').to_ascii_lowercase();
         match s.as_str() {
             THIS_PC_PARSING | "shell:mycomputerfolder" | "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => Some(Self::this_pc()),
-            HOME_SHELL_PARSING | "::{679f85cb-0220-4080-b29b-5540cc05aab6}" => Some(Self::Home),
+            HOME_SHELL_PARSING
+            | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+            | "shell:home"
+            | "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            | "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}" => Some(Self::Home),
             "::{645ff040-5081-101b-9f08-00aa002f954e}" | "shell:recyclebinfolder" | "shell:::{645ff040-5081-101b-9f08-00aa002f954e}" => {
                 Some(Location::RecycleBin)
             }
@@ -100,6 +104,14 @@ impl Location {
         Some(Location::Search { root: root?, query: query.trim().to_string() })
     }
 
+    /// The link [`from_search_ms`](Self::from_search_ms) reads this search back from: a second launch hands it to the running window.
+    /// A `+` is escaped because it is read as a space (issue #8550: a search for "c++" became one for "c", and one in `D:\C++` looked
+    /// in a folder that is not there).
+    pub fn search_ms_link(root: &Path, query: &str) -> String {
+        let enc = |s: &str| s.replace('%', "%25").replace('&', "%26").replace('+', "%2B");
+        format!("search-ms:query={}&crumb=location:{}", enc(query), enc(&root.to_string_lossy()))
+    }
+
     /// The same place with its path tidied (see [`clean_path`]).
     pub fn cleaned(self) -> Location {
         match self {
@@ -123,10 +135,24 @@ impl Location {
         match self {
             Location::Path(p) | Location::Search { root: p, .. } if cfg!(windows) && is_cloud(p) => None,
             Location::Path(p) => Some(p),
-            // (a search with no folder, started on Home, has no folder for commands: issue 377)
-            Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
+            // (a search with no folder, started on Home, has no folder for commands: issue 377; one in a library neither, as the
+            // library itself)
+            Location::Search { root, .. } if !root.as_os_str().is_empty() && !is_library_file(root) => Some(root),
             _ => None,
         }
+    }
+
+    /// The place a search with this `root` was started from: Home for a search with no folder (issue 377), the library for one in a
+    /// library (its root is the `.library-ms` file), else the folder.
+    pub fn searched(root: PathBuf) -> Location {
+        if root.as_os_str().is_empty() {
+            return Location::Home;
+        }
+        if is_library_file(&root) {
+            let name = root.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            return Location::Library { file: root, name };
+        }
+        Location::Path(root)
     }
 
     /// Parent for the "Up" button.
@@ -144,9 +170,7 @@ impl Location {
                 _ if p.has_root() && matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) => Some(Self::this_pc()),
                 _ => Some(Location::Home),
             },
-            // (a search with no folder was started on Home: issue 377)
-            Location::Search { root, .. } if root.as_os_str().is_empty() => Some(Location::Home),
-            Location::Search { root, .. } => Some(Location::Path(root.clone())),
+            Location::Search { root, .. } => Some(Self::searched(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
@@ -178,6 +202,11 @@ impl Location {
             Location::Path(p) => display_name(p),
         }
     }
+}
+
+/// Whether `path` names a Windows library (`.library-ms`), by its name only.
+pub fn is_library_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("library-ms"))
 }
 
 /// Last part of a shell parsing name (`::{GUID}\Foo` → `Foo`).
@@ -494,6 +523,12 @@ mod tests {
         assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms\"), None);
         assert_eq!(Location::from_shell_name(r#""C:\Users\x\Saved Searches\Pictures.SEARCH-MS""#), Some(loc.clone()));
         assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.library-ms"), None);
+        // a search in a library has no folder of its own, and Up goes back to the library
+        let file = Path::new("libs").join("Pictures.library-ms");
+        let search = Location::Search { root: file.clone(), query: "cat".into() };
+        assert_eq!(search.path(), None);
+        assert_eq!(search.parent(), Some(Location::Library { file, name: "Pictures".into() }));
+        assert_eq!(Location::searched(PathBuf::new()), Location::Home);
     }
 
     #[test]
@@ -816,6 +851,20 @@ mod search_ms_tests {
         assert_eq!(Location::from_search_ms("search-ms:crumb=location:C:%5C"), None);
         assert_eq!(Location::from_search_ms("search-ms:query=x"), None);
         assert_eq!(Location::from_search_ms(r"C:\Users"), None);
+    }
+
+    #[test]
+    fn a_search_handed_to_the_running_window_keeps_its_words_and_folder() {
+        // the first launch reads the link, the running window reads the one made from it (#8550)
+        for link in [
+            "search-ms:query=c%2B%2B&crumb=location:D%3A%5CBooks",
+            "search-ms:query=rapor&crumb=location:D%3A%5CC%2B%2B",
+            "search-ms:query=100%25%20R%26D&crumb=location:D%3A%5Cmy%2520folder",
+        ] {
+            let Some(Location::Search { root, query }) = Location::from_search_ms(link) else { panic!("{link}") };
+            let handed = Location::search_ms_link(&root, &query);
+            assert_eq!(Location::from_search_ms(&handed), Some(Location::Search { root, query }), "{link} was handed on as {handed}");
+        }
     }
 }
 

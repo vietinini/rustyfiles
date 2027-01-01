@@ -128,7 +128,7 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
         "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
-            Some((on, set)) => (on_off(on).to_string(), Some(crate::settings_view::switch("desktop-live-wallpaper", p, on, move |_, cx| settings::update(cx, |s| set(s, !on))))),
+            Some((on, set)) => (on_off(on).to_string(), Some(sw("desktop-live-wallpaper", p, on, set))),
             None => (String::new(), None),
         },
         _ => match crate::dock_page::mirror(p, s, id) {
@@ -150,8 +150,7 @@ fn go(sub: Sub, mark: Option<String>, window: &mut Window, cx: &mut App) {
 /// The chevron that goes to a setting's home, with the home's path as its tip.
 pub(crate) fn go_button(p: &Palette, id: (&'static str, usize), sub: Sub, mark: Option<String>) -> AnyElement {
     let pp = *p;
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), path_text(sub))
         .flex_shrink_0()
         .p_1()
         .rounded(theme::RADIUS_SM)
@@ -257,8 +256,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         // (the Changed view, design 4.6, M29: grouped by page, each with its own reset; the reset-all stays on Backup and reset)
         let title = t!("Varsayılandan farklı ayarlar: {n}").replace("{n}", &changed.to_string());
         let pp = *p;
-        let open = div()
-            .id(("ov-changed", 0usize))
+        let open = rf_ui::a11y::button(div().id(("ov-changed", 0usize)), title.clone())
             .flex_shrink_0()
             .p_1()
             .rounded(theme::RADIUS_SM)
@@ -324,8 +322,7 @@ fn feature_chip(p: &Palette, s: &Settings, i: usize, id: &'static str, name: &'s
     let (on, usable) = feature_state(id, s, cx);
     let pp = *p;
     let label: SharedString = format!("{}: {}", crate::i18n::t(name), on_off(on)).into();
-    h_flex()
-        .id(("ov-feature", i))
+    rf_ui::a11y::toggle_button(h_flex().id(("ov-feature", i)), label.clone(), on)
         .h(px(32.))
         .px_3()
         .gap_2()
@@ -404,6 +401,8 @@ fn recordable(field: &str) -> bool {
     use crate::settings_spec::Role;
     crate::settings_spec::place_of(field).is_some_and(|p| matches!(p.role, Role::Hero | Role::Top | Role::Child))
         && !crate::settings_reset::KEEP_PRIVATE.contains(&field)
+        // (its Undo writes the old value and nothing else, which leaves these two half put back)
+        && !crate::settings_changed::MORE_THAN_A_VALUE.contains(&field)
         && crate::settings_view::row_of_id(field).is_some_and(|r| r.1.is_some())
 }
 
@@ -588,6 +587,13 @@ mod tests {
             assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dock_scroll_volume"]);
             let back = with_old_value(&system, &l[0].0, &l[0].1).unwrap();
             assert_eq!((back.dock_scroll_volume, back.dock_scroll_volume_overall), (true, false));
+            // what Tab does, from the round to the other pane: one record, and Undo gives the round back
+            let round = Settings { tab_focus_cycle: true, ..Default::default() };
+            let other = Settings { tab_switches_panes: true, ..Default::default() };
+            let l_tab = recorded(&toml::Table::try_from(&round).unwrap(), &toml::Table::try_from(&other).unwrap(), &[], 9, super::recordable).unwrap();
+            assert_eq!(l_tab.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["tab_focus_cycle"]);
+            let back = with_old_value(&other, &l_tab[0].0, &l_tab[0].1).unwrap();
+            assert_eq!((back.tab_focus_cycle, back.tab_switches_panes), (true, false));
             // a merged row's other field that has a row of its own (the style's maximized backdrop) stays a record of its own
             assert!(crate::dock_page::merged_row_of("dock_maximized_backdrop").is_none());
             // the old value in words, as the row says it (design 4.6): a labelled switch, the Dock's merged choice, the scroll's

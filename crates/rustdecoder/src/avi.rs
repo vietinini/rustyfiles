@@ -537,10 +537,12 @@ fn reorder_h264<R: Read + Seek>(r: &mut R, samples: &mut [Sample], raw: &[u32], 
         }
         i = j;
     }
-    let delay = rank.iter().enumerate().map(|(k, &rk)| k as i64 - rk as i64).max().unwrap_or(0).max(0);
+    let delay = rank.iter().enumerate().map(|(k, &rk)| k.saturating_sub(rk)).max().unwrap_or(0);
+    // (the chunks' own time slots: where a frame was dropped, the next picture is later than one step, #8674)
+    let slots: Vec<i64> = samples.iter().map(|s| s.dts).collect();
     for (k, s) in samples.iter_mut().enumerate() {
-        s.pts = rank[k] as i64 * step;
-        s.dts = (k as i64 - delay) * step;
+        s.pts = slots[rank[k]];
+        s.dts = k.checked_sub(delay).map_or(slots[0] + (k as i64 - delay as i64) * step, |d| slots[d]);
     }
 }
 
@@ -566,7 +568,15 @@ fn build_audio(s: &Stream, t: &mut Track) {
         0x2000 => Codec::Ac3 { config: Vec::new() },
         _ => Codec::Other,
     };
-    if matches!(t.codec, Codec::Other) {
+    if let (6 | 7, 8) = (tag, bits) {
+        // the sound of telephones and security cameras: a byte a sample, on a curve
+        t.fourcc = if tag == 6 { crate::mp4::A_LAW } else { crate::mp4::MU_LAW };
+        t.codec = Codec::Pcm { bits: 8, float: false, big_endian: false };
+    }
+    if tag == 0x50 {
+        // MPEG layer II: no codec of its own, the sound decoder knows it by this name
+        t.fourcc = *b"mp2 ";
+    } else if matches!(t.codec, Codec::Other) {
         // listed, not read
         return;
     }

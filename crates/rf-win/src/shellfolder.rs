@@ -84,6 +84,7 @@ fn filetime_ms(ft: FILETIME) -> i64 {
 /// An item that was listed before is found by the ID list kept for it (see [`ID_LISTS`]) before any walk.
 pub(crate) fn bind(parsing: &str) -> anyhow::Result<IShellItem> {
     ensure_com();
+    crate::fileops::refuse_look_alike(std::path::Path::new(parsing))?;
     let target = parsing.trim();
     match by_name(target) {
         Ok(item) => Ok(item),
@@ -146,6 +147,15 @@ fn remember(item: &IShellItem, parsing: &str) {
 fn by_id_list(parsing: &str) -> Option<IShellItem> {
     let id = ID_LISTS.lock().as_ref()?.get(parsing)?.to_vec();
     unsafe { SHCreateItemFromIDList(id.as_ptr() as *const ITEMIDLIST) }.ok()
+}
+
+/// A portable device's item as it was listed; `None` for any other name, or one that was not listed yet.
+///
+/// WHY NOT BY NAME FIRST, as [`bind`] does: the device's folder can only look a name up among everything it holds, and the phone answers
+/// one request at a time. Opened first, a DCIM folder of an Android phone got no picture at all within the limit, and then the whole
+/// phone was left alone (issue 4916). The listing that put the item on the screen has kept its ID list already.
+pub(crate) fn listed_on_device(parsing: &str) -> Option<IShellItem> {
+    device_of(parsing).and_then(|_| by_id_list(parsing))
 }
 
 fn by_name(parsing: &str) -> windows::core::Result<IShellItem> {
@@ -399,6 +409,7 @@ const APPLETS: &[&str] = &[
     "5399e694-6ce5-4d6c-8fce-1d8870fdcba0", // Control Panel (category view)
     "ed7ba470-8e54-465e-825c-99712043e01c", // All Tasks ("God mode")
     "2227a280-3aea-1069-a2de-08002b30309d", // Printers
+    "a8a91a66-3a7d-4424-8d24-04e180695c7a", // Devices and Printers
     "7007acc7-3202-11d1-aad2-00805fc1270e", // Network Connections
     "7b81be6a-ce2b-4676-a29e-eb907a5126c5", // Programs and Features
     "4234d49b-0245-4df3-b780-3893943456e1", // Apps (AppsFolder)
@@ -417,17 +428,30 @@ pub fn is_applet(parsing: &str) -> bool {
 /// open. Folders on the file system come back with their `fs_path` (the caller opens those as
 /// ordinary folders). `None` = leave it to Explorer.
 pub fn browsable(s: &str) -> Option<Place> {
-    let item = bind(s).ok()?;
-    if !attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+    if is_applet(s) {
         return None;
     }
-    let place = place_of(&item)?;
-    if is_applet(&place.parsing) || is_applet(s) {
+    browsable_item(&bind(s).ok()?)
+}
+
+/// Same check for a shell item already available from a shortcut's ID list.
+pub(crate) fn browsable_item(item: &IShellItem) -> Option<Place> {
+    if !attrs(item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+        return None;
+    }
+    let place = place_of(item)?;
+    if is_applet(&place.parsing) {
         return None;
     }
     // the enumerator has to open (a namespace extension that cannot is no folder to us)
     unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()? };
+    remember(item, &place.parsing);
     Some(place)
+}
+
+/// Whether a `::{GUID}` / `shell:` name stands for a shell folder, the applet namespaces included. An app of the apps folder is none.
+pub fn is_folder(s: &str) -> bool {
+    bind(s).is_ok_and(|item| attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER))
 }
 
 /// Devices under This PC that are not drives: MTP phones and cameras, Phone Link's mobile
@@ -496,6 +520,7 @@ fn folder_and_name(parsing: &str) -> Option<(&str, &str)> {
 /// incorrect (0x80070057)": the copy and the menu asked the shell by the name only, which issue 49 found the portable-device folder
 /// refuses). The caller frees it with `CoTaskMemFree`.
 pub(crate) fn id_list(parsing: &str) -> anyhow::Result<*mut ITEMIDLIST> {
+    crate::fileops::refuse_look_alike(std::path::Path::new(parsing))?;
     ensure_com();
     let w = crate::wide::shell_name(parsing.trim());
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -621,6 +646,9 @@ mod tests {
         assert!(!is_applet(LIBRARIES));
         assert!(browsable("::{26EE0668-A00A-44D7-9371-BEB064C98683}").is_none());
         assert!(browsable("shell:ControlPanelFolder").is_none());
+        assert!(browsable("shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}").is_none(), "Devices and Printers");
+        assert!(is_folder("shell:ControlPanelFolder"));
+        assert!(!is_folder("::{00000000-0000-0000-0000-000000000000}"));
         let lib = browsable(LIBRARIES).expect("libraries browse");
         assert!(!lib.name.is_empty());
         assert!(browsable("::{00000000-0000-0000-0000-000000000000}").is_none());

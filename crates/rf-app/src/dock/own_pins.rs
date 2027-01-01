@@ -97,25 +97,51 @@ static SCREENS: std::sync::Mutex<Vec<(PinnedApp, String)>> = std::sync::Mutex::n
 
 /// Takes [`SCREENS`] from the read of the pin file that [`left_launchers`] has just made.
 fn note_screens(loaded: &ownpins::Loaded) {
-    let mut last = SCREENS.lock().unwrap_or_else(|e| e.into_inner());
-    match loaded {
-        ownpins::Loaded::Found(f) => *last = f.alive_screens(|f| f.exists()),
-        ownpins::Loaded::Absent => last.clear(),
-        ownpins::Loaded::Unreadable => {}
-    }
+    // (the disk is asked before the lock is taken: `screen_pins` takes it too, and must not wait for a drive that does not answer)
+    let found = match loaded {
+        ownpins::Loaded::Found(f) => f.alive_screens(|f| f.exists()),
+        ownpins::Loaded::Absent => Vec::new(),
+        ownpins::Loaded::Unreadable => return,
+    };
+    *SCREENS.lock().unwrap_or_else(|e| e.into_inner()) = found;
 }
 
 /// The pins and the left island's launchers that are given to one screen, each with the dock that holds it: the device name of
 /// its monitor (`\\.\DISPLAY2`), or `None` for the main dock. `docks`: the monitors that have a dock of their own now. Reads no
 /// file: it goes by what [`left_launchers`] has just read, so that is called FIRST (the island asks for both in one go, in that
-/// order). Blocks only when there is such a pin (the monitors are asked for): a worker thread.
+/// order). Blocks only when there is such a pin (the monitors are asked for): a worker thread. The island also asks for this
+/// alone, when the docks change and at each look: it waits for no file and for none of the locks the reads of the pins hold, so
+/// a read that is slow or never comes back keeps no pin on the wrong screen.
 pub fn screen_pins(docks: &[String]) -> Vec<(PinnedApp, Option<String>)> {
+    static LAST: std::sync::Mutex<Vec<(PinnedApp, Option<String>)>> = std::sync::Mutex::new(Vec::new());
     let given = SCREENS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if given.is_empty() {
         return Vec::new();
     }
     let monitors = rf_win::desktop::monitors::list();
-    given.into_iter().map(|(pin, screen)| (pin, dock_of(&screen, &monitors, docks))).collect()
+    sorted(given, &monitors, docks, &mut LAST.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`screen_pins`] for these pins, monitors and docks; `last` is its answer before. A list of monitors that lacks the monitor of
+/// an open dock is a failed read (the system could not list them for a moment, as `monitors::reconcile` knows too): the answer
+/// there is stays, where every pin of such a screen went to the main dock.
+fn sorted(given: Vec<(PinnedApp, String)>, monitors: &[rf_win::desktop::monitors::MonitorInfo], docks: &[String], last: &mut Vec<(PinnedApp, Option<String>)>) -> Vec<(PinnedApp, Option<String>)> {
+    if last.is_empty() || docks.iter().all(|dock| monitors.iter().any(|m| m.adapter_name == *dock)) {
+        *last = given.into_iter().map(|(pin, screen)| (pin, dock_of(&path_now(screen, monitors), monitors, docks))).collect();
+    }
+    last.clone()
+}
+
+/// The device path a pin's monitor has now: its own while it is connected there; else that of the connected monitor that Windows
+/// knows as the same one (`monitors::moved_to`). The path changes when the cable goes to another port, and the pins of that
+/// screen were all on the main dock then. The pin file keeps the path it has. The registry is asked only for a pin whose path
+/// is not connected.
+fn path_now(screen: String, monitors: &[rf_win::desktop::monitors::MonitorInfo]) -> String {
+    use rf_win::desktop::monitors::{kept_edid, moved_to};
+    if monitors.iter().any(|m| m.device_key == screen) {
+        return screen;
+    }
+    moved_to(&screen, monitors, kept_edid).map_or(screen, |m| m.device_key.clone())
 }
 
 /// The dock that holds a pin given to the monitor `screen` (its device path): that monitor's own, by its device name, when it is
@@ -142,7 +168,7 @@ pub fn register(island: WeakEntity<MiddleIsland>, cx: &mut App) {
 }
 
 /// Every middle island that is still there reads the pins again.
-fn reload_islands(cx: &mut App) {
+pub(super) fn reload_islands(cx: &mut App) {
     let islands: Vec<WeakEntity<MiddleIsland>> = cx.try_global::<Islands>().map(|i| i.0.clone()).unwrap_or_default();
     for island in islands {
         let _ = island.update(cx, |me, cx| me.reload_pins(cx));
@@ -161,6 +187,51 @@ pub fn set_pinned(app: DockApp, pin: bool, cx: &mut App) {
             }
             Ok(Changed::Same) => log::info!("dock: the pin list needed no change ({} for the app of the menu)", if pin { "it is already on it, or cannot be pinned" } else { "it is not on the dock's own list" }),
             Err(e) => log::warn!("dock: cannot change the pin list: {e:?}"),
+        }
+    })
+    .detach();
+}
+
+/// The Properties of a pin's shortcut were opened from the dock: when the shortcut is written again in the next minutes, its pins take
+/// the icon it names now (issue 8301: "Change icon" was saved in the shortcut and the dock kept the icon the app was pinned with).
+/// WHY the file is looked at: nothing says when Windows' sheet is applied, and "Apply" may be pressed several times while it is open.
+pub fn follow_link_icon(link: PathBuf, cx: &mut App) {
+    const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+    const LOOKS: usize = 300;
+    if !link.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url")) {
+        return;
+    }
+    let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    cx.spawn(async move |cx| {
+        let first = link.clone();
+        let mut seen = cx.background_executor().spawn(async move { written(&first) }).await;
+        for _ in 0..LOOKS {
+            cx.background_executor().timer(LOOK).await;
+            let (file, before) = (link.clone(), seen);
+            let (now, done) = cx
+                .background_executor()
+                .spawn(async move {
+                    let now = written(&file);
+                    if now.is_none() || now == before {
+                        return (before, None);
+                    }
+                    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let read = file.clone();
+                    let pin = rf_win::sta::call(std::time::Duration::from_secs(5), move || rf_win::dock::pins::pinned_from_shortcut(&read, &name)).flatten();
+                    // (not readable just now, half written or the shell thread is busy: looked at again)
+                    let Some(pin) = pin else { return (before, None) };
+                    (now, Some(apply_with(|f| f.set_link_icon(&file, &pin.icon))))
+                })
+                .await;
+            seen = now;
+            match done {
+                Some(Ok(Changed::Written)) => {
+                    log::info!("dock: a pin took the new icon of its shortcut");
+                    cx.update(reload_islands);
+                }
+                Some(Err(e)) => log::warn!("dock: a pin's new icon cannot be saved: {e:?}"),
+                Some(Ok(Changed::Same)) | None => {}
+            }
         }
     })
     .detach();
@@ -727,6 +798,29 @@ mod tests {
         let docks = [r"\\.\DISPLAY1".to_string()];
         assert_eq!(dock_of("main", &swapped, &docks).as_deref(), Some(r"\\.\DISPLAY1"));
         assert_eq!(dock_of("left", &swapped, &docks), None);
+    }
+
+    #[test]
+    fn the_pins_read_once_are_sorted_for_the_docks_there_are_and_a_failed_list_changes_nothing() {
+        use rf_win::desktop::monitors::MonitorInfo;
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        let monitor = |key: &str, name: &str, primary: bool| MonitorInfo { device_key: key.into(), adapter_name: name.into(), rect: Default::default(), work: Default::default(), primary, dpi: 96, scale_percent: 100 };
+        let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
+        let given = vec![(pin("a"), "left".to_string()), (pin("b"), "right".to_string()), (pin("c"), "main".to_string())];
+        let monitors = [monitor("main", r"\\.\DISPLAY1", true), monitor("left", r"\\.\DISPLAY2", false), monitor("right", r"\\.\DISPLAY3", false)];
+        let docks_of = |sorted: Vec<(PinnedApp, Option<String>)>| sorted.into_iter().map(|(_, dock)| dock).collect::<Vec<_>>();
+        let (two, three) = (Some(r"\\.\DISPLAY2".to_string()), Some(r"\\.\DISPLAY3".to_string()));
+        let mut last = Vec::new();
+        // read while only the main dock was there (the other monitors came on late): every pin is on it
+        assert_eq!(docks_of(super::sorted(given.clone(), &monitors, &[], &mut last)), [None, None, None]);
+        // the other docks open, and no read of the file comes after: the same pins are sorted for them, each on its dock
+        let docks = [r"\\.\DISPLAY2".to_string(), r"\\.\DISPLAY3".to_string()];
+        assert_eq!(docks_of(super::sorted(given.clone(), &monitors, &docks, &mut last)), [two.clone(), three.clone(), None]);
+        // the system lists no monitor for a moment, or not all: the docks are open, their pins stay where they are
+        assert_eq!(docks_of(super::sorted(given.clone(), &[], &docks, &mut last)), [two.clone(), three.clone(), None]);
+        assert_eq!(docks_of(super::sorted(given.clone(), &monitors[..2], &docks, &mut last)), [two.clone(), three, None]);
+        // a monitor that is gone with its dock closed is no failed list: its pins are on the main dock
+        assert_eq!(docks_of(super::sorted(given, &monitors[..2], &docks[..1], &mut last)), [two, None, None]);
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! "Open with" on Linux: the programs the desktop offers for a file type, read the freedesktop way.
 //!
 //! - A file's type is its MIME type, found from its extension in shared-mime-info's `globs2` (the heaviest
-//!   glob wins); its parents (`subclasses`: `text/x-rust` is a `text/plain`) are offered for too.
+//!   glob wins); its aliases (`aliases`: `video/x-matroska` is `video/matroska`) are the same type, and its
+//!   parents (`subclasses`: `text/x-rust` is a `text/plain`) are offered for too. A file without an extension
+//!   has its type from its whole name (`Makefile`), else from how it starts (`magic`).
 //! - The programs are `.desktop` files: the user's and the system's `mimeapps.list` name the default ones and
 //!   the added and removed ones, and each `applications` folder's `mimeinfo.cache` lists the rest.
 //! - A program starts with its `Exec=` line, the files put in for its field codes (`%f %F %u %U`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::ctxmenu::ShellIcon;
@@ -63,6 +66,10 @@ pub fn set_default(ext: &str, id: &str) -> anyhow::Result<()> {
 fn set_default_in(ext: &str, id: &str, dirs: &Dirs) -> anyhow::Result<()> {
     let ext = ext.trim_start_matches('.');
     let mime = mime_of(ext, &dirs.data).ok_or_else(|| anyhow::anyhow!("no file type is known for .{ext}"))?;
+    let aliases = Aliases::read(&dirs.data);
+    // (xdg-open / xdg-mime on non-GNOME/KDE desktops still query legacy aliases such as video/x-matroska
+    // without consulting mime/aliases, so every alias of the type gets the new default too)
+    let mimes = aliases.names(&mime);
     let dir = dirs.config.first().filter(|d| d.is_absolute()).ok_or_else(|| anyhow::anyhow!("no config folder"))?;
     let mut path = dir.join("mimeapps.list");
     // (a list kept in a dotfiles repository is a link: the file it points to is written, the link stays)
@@ -75,7 +82,7 @@ fn set_default_in(ext: &str, id: &str, dirs: &Dirs) -> anyhow::Result<()> {
         // (a list that cannot be read is not replaced by one with a single line)
         Err(e) => return Err(e.into()),
     };
-    let text = with_default(&old, &mime, id);
+    let text = mimes.iter().fold(old, |acc, m| with_default(&acc, m, id));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -148,7 +155,8 @@ fn edit_list(text: &str, section: &str, mime: &str, change: impl Fn(Vec<String>)
 /// desktop's toolkit to sit on), so the menu lists them.
 pub fn other_apps(ext: &str) -> Vec<App> {
     let dirs = Dirs::from_env();
-    let offered: Vec<String> = apps_for(ext, &dirs).into_iter().map(|e| e.name).collect();
+    // (by identity, not by name: two versions of one program share a display name, issue 3725)
+    let offered: Vec<String> = apps_for(ext, &dirs).into_iter().map(|e| e.id).collect();
     others(&offered, all_apps(&dirs))
         .into_iter()
         .map(|e| {
@@ -160,9 +168,10 @@ pub fn other_apps(ext: &str) -> Vec<App> {
 
 /// The programs of `all` that open files and are not in `offered`, by name.
 fn others(offered: &[String], all: Vec<Entry>) -> Vec<Entry> {
-    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.name)).collect();
+    // (`offered` holds desktop ids: two programs can share one display name, issue 3725)
+    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.id)).collect();
     out.sort_by_key(|e| e.name.to_lowercase());
-    out.dedup_by(|a, b| a.name == b.name);
+    out.dedup_by(|a, b| a.id == b.id);
     out
 }
 
@@ -214,10 +223,205 @@ fn all_apps(dirs: &Dirs) -> Vec<Entry> {
 
 /// The extension (".glb") "Open with" lists programs for: the items' own, when they all have the same one.
 /// Its case is kept (`.C` is C++, `.c` is C: see `mime_of`); extensions that differ only in case are one selection.
+/// Files without an extension have their MIME type here ("text/x-makefile"), which every function that takes an extension takes too.
+/// It can read the files, so it is not for the interface thread.
 pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
-    let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    items_type(items, &Dirs::from_env().data)
+}
+
+fn items_type(items: &[PathBuf], data: &[PathBuf]) -> Option<String> {
+    // (read once, and only when a file needs it)
+    let mut types = None;
+    let mut ext = |p: &Path| match p.extension() {
+        Some(e) => Some(format!(".{}", e.to_string_lossy())),
+        None => type_without_ext(p, types.get_or_insert_with(|| Types::read(data))),
+    };
     let first = ext(items.first()?)?;
-    items.iter().all(|p| ext(p).is_some_and(|e| e.to_lowercase() == first.to_lowercase())).then_some(first)
+    items.iter().skip(1).all(|p| ext(p).is_some_and(|e| e.to_lowercase() == first.to_lowercase())).then_some(first)
+}
+
+/// The type of a file whose name has no extension, found as the desktop finds it: from the whole name (`Makefile`, `README`), else
+/// from how the file starts, else plain text when it reads as text. `None` for a folder, and for what is not on the disk and has no
+/// known name.
+fn type_without_ext(path: &Path, types: &Types) -> Option<String> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).ok();
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy();
+    let known = types.names.iter().filter(|g| g.matches(&name)).max_by_key(|g| (g.weight, g.glob.len()));
+    if let Some(g) = known {
+        return Some(g.mime.clone());
+    }
+    // (only a real file is read: a pipe would wait for a program to write to it)
+    if !meta?.is_file() {
+        return None;
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(HEAD).read_to_end(&mut head).ok()?;
+    let by_content = types
+        .magic
+        .iter()
+        .filter_map(|magic| magic_type(magic, &head))
+        .reduce(|best, other| if other.0 > best.0 { other } else { best });
+    Some(match by_content {
+        Some((_, mime)) => mime,
+        // (the test of the shared-mime-info specification; an empty file is one to write in)
+        None if head.iter().take(128).all(|b| *b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r')) => "text/plain".into(),
+        None => "application/octet-stream".into(),
+    })
+}
+
+/// How much of a file is read to find its type. Only a few rare types are told further in.
+const HEAD: u64 = 16 << 10;
+
+/// What shared-mime-info knows of files by their whole name and by how they start.
+struct Types {
+    names: Vec<NameGlob>,
+    magic: Vec<Vec<u8>>,
+}
+
+impl Types {
+    fn read(data: &[PathBuf]) -> Types {
+        Types { names: name_globs(data), magic: data.iter().filter_map(|d| std::fs::read(d.join("mime/magic")).ok()).collect() }
+    }
+}
+
+/// A name of shared-mime-info's `globs2` that is not just an extension: `makefile`, `readme*`.
+struct NameGlob {
+    weight: u32,
+    mime: String,
+    glob: String,
+    case_sensitive: bool,
+}
+
+impl NameGlob {
+    fn matches(&self, name: &str) -> bool {
+        if self.case_sensitive { fits(self.glob.as_bytes(), name.as_bytes()) } else { fits(self.glob.to_lowercase().as_bytes(), name.to_lowercase().as_bytes()) }
+    }
+}
+
+fn name_globs(data: &[PathBuf]) -> Vec<NameGlob> {
+    let mut out = Vec::new();
+    for d in data {
+        let Ok(text) = std::fs::read_to_string(d.join("mime/globs2")) else { continue };
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let mut parts = line.splitn(4, ':');
+            let (Some(weight), Some(mime), Some(glob)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            if glob.starts_with("*.") {
+                continue;
+            }
+            let case_sensitive = parts.next().is_some_and(|f| f.split(',').any(|f| f == "cs"));
+            out.push(NameGlob { weight: weight.parse().unwrap_or(50), mime: mime.into(), glob: glob.into(), case_sensitive });
+        }
+    }
+    out
+}
+
+/// Whether `name` fits `glob`: `*` is any text, `?` one byte, `[a-z]` one byte of a set.
+fn fits(glob: &[u8], name: &[u8]) -> bool {
+    match glob {
+        [] => name.is_empty(),
+        [b'*', rest @ ..] => (0..=name.len()).any(|i| fits(rest, &name[i..])),
+        [b'[', rest @ ..] if rest.contains(&b']') => {
+            let end = rest.iter().position(|b| *b == b']').unwrap_or(0);
+            let (mut set, mut hit) = (&rest[..end], false);
+            while let Some(&first) = set.first() {
+                let last = if set.len() > 2 && set[1] == b'-' { set[2] } else { first };
+                hit |= name.first().is_some_and(|b| (first..=last).contains(b));
+                set = &set[if last == first { 1 } else { 3 }.min(set.len())..];
+            }
+            hit && fits(&rest[end + 1..], &name[1..])
+        }
+        [one, rest @ ..] => name.first().is_some_and(|b| *one == b'?' || b == one) && fits(rest, &name[1..]),
+    }
+}
+
+/// The type shared-mime-info's `magic` file gives a file that starts with `head`, and how sure it is (its priority). The types are in
+/// the order of their priority, so the first one that fits is the answer. `None` also for a damaged list.
+fn magic_type(magic: &[u8], head: &[u8]) -> Option<(u32, String)> {
+    let mut rest = magic.strip_prefix(b"MIME-Magic\0\n")?;
+    let mut section: Option<(u32, String)> = None;
+    // How deep the rules above this one fit. A rule counts only under one that fits, and a type fits when a rule with none below it does.
+    let mut depth = 0;
+    let mut last_fits = false;
+    while !rest.is_empty() {
+        if rest[0] == b'[' {
+            if last_fits {
+                return section;
+            }
+            let end = rest.iter().position(|b| *b == b'\n')?;
+            let (priority, mime) = std::str::from_utf8(&rest[1..end]).ok()?.strip_suffix(']')?.split_once(':')?;
+            section = Some((priority.parse().ok()?, mime.to_string()));
+            (depth, last_fits) = (0, false);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        let (rule, after) = MagicRule::read(rest)?;
+        rest = after;
+        if last_fits && rule.indent < depth {
+            return section;
+        }
+        last_fits = false;
+        if rule.indent <= depth {
+            let hit = rule.fits(head);
+            depth = if hit { rule.indent + 1 } else { rule.indent };
+            last_fits = hit;
+        }
+    }
+    if last_fits { section } else { None }
+}
+
+/// One line of `magic`: `[indent]>offset=value[&mask][~word][+range]`, the value and the mask as raw bytes.
+struct MagicRule<'a> {
+    indent: usize,
+    offset: usize,
+    value: &'a [u8],
+    mask: Option<&'a [u8]>,
+    word: usize,
+    range: usize,
+}
+
+impl<'a> MagicRule<'a> {
+    fn read(line: &'a [u8]) -> Option<(MagicRule<'a>, &'a [u8])> {
+        fn number(b: &[u8]) -> Option<(usize, &[u8])> {
+            let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            Some((std::str::from_utf8(&b[..n]).ok()?.parse().ok()?, &b[n..]))
+        }
+        let (indent, rest) = if line[0] == b'>' { (0, line) } else { number(line)? };
+        let (offset, rest) = number(rest.strip_prefix(b">")?)?;
+        let rest = rest.strip_prefix(b"=")?;
+        let len = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]) as usize;
+        let value = rest.get(2..2 + len)?;
+        let mut rule = MagicRule { indent, offset, value, mask: None, word: 1, range: 1 };
+        let mut rest = &rest[2 + len..];
+        loop {
+            match rest.split_first()? {
+                (b'\n', after) => return Some((rule, after)),
+                (b'&', after) => {
+                    rule.mask = Some(after.get(..len)?);
+                    rest = &after[len..];
+                }
+                (b'~', after) => (rule.word, rest) = number(after)?,
+                (b'+', after) => (rule.range, rest) = number(after)?,
+                _ => return None,
+            }
+        }
+    }
+
+    fn fits(&self, head: &[u8]) -> bool {
+        // (numbers of the machine's own byte order are written big-endian)
+        let swap = cfg!(target_endian = "little") && self.word > 1;
+        let at = |i: usize| if swap { i / self.word * self.word + self.word - 1 - i % self.word } else { i };
+        let byte = |of: &[u8], i: usize| of.get(at(i)).copied().unwrap_or(0);
+        (self.offset..self.offset.saturating_add(self.range)).take_while(|start| start + self.value.len() <= head.len()).any(|start| {
+            (0..self.value.len()).all(|i| {
+                let mask = self.mask.map_or(0xff, |m| byte(m, i));
+                head[start + i] & mask == byte(self.value, i) & mask
+            })
+        })
+    }
 }
 
 /// Opens `items` with the program `id` (its `.desktop` file id, [`App::id`]) among those offered for `ext`.
@@ -231,7 +435,7 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no program {id:?} for {ext}"))?;
     let dir = items.first().and_then(|p| entry.start_in(p));
     for argv in command_lines(&entry, items) {
-        let argv = if entry.terminal { crate::shell::in_terminal(argv)? } else { argv };
+        let argv = if entry.terminal { in_terminal(argv)? } else { argv };
         let (program, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{}: empty Exec line", entry.id))?;
         crate::shell::spawn_detached(Path::new(program), args, dir.as_deref())?;
     }
@@ -311,8 +515,12 @@ impl Entry {
     }
 }
 
-/// The programs for `ext`, in the order they are offered.
+/// The programs for `ext`, in the order they are offered. `ext` can be a MIME type ([`ext_for_items`]).
 pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
+    // (no extension has a slash in it)
+    if ext.contains('/') {
+        return apps_for_mime(ext, dirs);
+    }
     // (the case stays: a case-sensitive glob is a different type, `*.C` against `*.c`)
     let ext = ext.trim_start_matches('.');
     if ext.is_empty() {
@@ -330,13 +538,14 @@ pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
     let dir = entry.start_in(path);
     command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
         .into_iter()
-        .map(|argv| if entry.terminal { crate::shell::in_terminal(argv).unwrap_or_default() } else { argv })
+        .map(|argv| if entry.terminal { in_terminal(argv).unwrap_or_default() } else { argv })
         .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir.as_deref()).is_ok()))
 }
 
 fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
-    let types = with_parents(mime, &dirs.data);
-    let lists = MimeApps::read(dirs);
+    let aliases = Aliases::read(&dirs.data);
+    let types = with_parents(mime, &dirs.data, &aliases);
+    let lists = MimeApps::read(dirs, &aliases);
     let lang = language(|k| std::env::var(k).ok());
 
     let mut ids: Vec<String> = Vec::new();
@@ -356,7 +565,7 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
         }
     }
     for t in &types {
-        for id in cached_ids(t, &dirs.data) {
+        for id in cached_ids(t, &dirs.data, &aliases) {
             push(&id, &mut ids);
         }
     }
@@ -367,7 +576,7 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
             continue;
         }
         if let Some(e) = find_entry(&id, &dirs.data, &lang)
-            && !out.iter().any(|o| o.name == e.name)
+            && !out.iter().any(|o| o.id == e.id)
         {
             out.push(e);
         }
@@ -396,17 +605,94 @@ fn mime_of(ext: &str, data: &[PathBuf]) -> Option<String> {
     best.map(|(_, m)| m)
 }
 
+/// The MIME type aliases of shared-mime-info (`mime/aliases`: `alias canonical`, e.g. `video/x-matroska video/matroska`).
+/// Desktop files, `mimeinfo.cache`, `mimeapps.list` and `xdg-mime` often still use an alias where `globs2` names the
+/// canonical type, so both resolve to the same key when reading and are updated together when writing a default.
+#[derive(Debug, Default)]
+struct Aliases {
+    to_canonical: HashMap<String, String>,
+    by_canonical: HashMap<String, Vec<String>>,
+}
+
+impl Aliases {
+    fn read(data: &[PathBuf]) -> Aliases {
+        let mut raw: HashMap<String, String> = HashMap::new();
+        for d in data {
+            let Ok(text) = std::fs::read_to_string(d.join("mime/aliases")) else { continue };
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let (Some(alias), Some(canon)) = (parts.next(), parts.next()) else { continue };
+                if alias != canon {
+                    raw.entry(alias.to_string()).or_insert_with(|| canon.to_string());
+                }
+            }
+        }
+        // Resolve chains and break cycles deterministically (shared-mime-info ships e.g. application/pkcs12 <-> application/x-pkcs12).
+        let resolve = |start: &str| -> String {
+            let mut cur = start;
+            let mut seen: Vec<&str> = Vec::new();
+            while let Some(next) = raw.get(cur) {
+                if let Some(pos) = seen.iter().position(|&s| s == cur) {
+                    return seen[pos..].iter().copied().min().unwrap_or(cur).to_string();
+                }
+                seen.push(cur);
+                cur = next.as_str();
+            }
+            cur.to_string()
+        };
+        let mut keys: Vec<&str> = raw.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut to_canonical: HashMap<String, String> = HashMap::new();
+        let mut by_canonical: HashMap<String, Vec<String>> = HashMap::new();
+        for alias in keys {
+            let canon = resolve(alias);
+            if alias != canon {
+                to_canonical.insert(alias.to_string(), canon.clone());
+                let list = by_canonical.entry(canon).or_default();
+                if !list.iter().any(|a| a == alias) {
+                    list.push(alias.to_string());
+                }
+            }
+        }
+        Aliases { to_canonical, by_canonical }
+    }
+
+    fn canonical<'a>(&'a self, mime: &'a str) -> &'a str {
+        self.to_canonical.get(mime).map(String::as_str).unwrap_or(mime)
+    }
+
+    /// `mime`'s canonical name followed by every alias that maps to it.
+    fn names(&self, mime: &str) -> Vec<String> {
+        let canon = self.canonical(mime);
+        let mut out = vec![canon.to_string()];
+        if let Some(aliases) = self.by_canonical.get(canon) {
+            out.extend(aliases.iter().cloned());
+        }
+        out
+    }
+}
+
 /// `mime` and the types it is a kind of (`subclasses`), nearest first; every text type is also `text/plain`.
-fn with_parents(mime: &str, data: &[PathBuf]) -> Vec<String> {
+fn with_parents(mime: &str, data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     for d in data {
         let Ok(text) = std::fs::read_to_string(d.join("mime/subclasses")) else { continue };
         for line in text.lines() {
             if let Some((child, parent)) = line.split_once(' ') {
-                parents.entry(child.to_string()).or_default().push(parent.to_string());
+                let child = aliases.canonical(child.trim()).to_string();
+                let parent = aliases.canonical(parent.trim()).to_string();
+                let list = parents.entry(child).or_default();
+                if !list.contains(&parent) {
+                    list.push(parent);
+                }
             }
         }
     }
+    let mime = aliases.canonical(mime);
     let mut out = vec![mime.to_string()];
     let mut i = 0;
     while i < out.len() && out.len() < 16 {
@@ -432,7 +718,7 @@ pub(crate) struct MimeApps {
 }
 
 impl MimeApps {
-    fn read(dirs: &Dirs) -> MimeApps {
+    fn read(dirs: &Dirs, aliases: &Aliases) -> MimeApps {
         let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(str::to_lowercase).collect();
         let mut files: Vec<PathBuf> = Vec::new();
         for d in &dirs.config {
@@ -449,14 +735,14 @@ impl MimeApps {
         let mut out = MimeApps::default();
         for f in files {
             if let Ok(text) = std::fs::read_to_string(&f) {
-                out.merge(&text);
+                out.merge_with(&text, aliases);
             }
         }
         out
     }
 
-    /// Adds one file's lists after the ones read already (which win for a default).
-    pub(crate) fn merge(&mut self, text: &str) {
+    /// Adds one file's lists after the ones read already (which win for a default), folding aliases onto their canonical type.
+    fn merge_with(&mut self, text: &str, aliases: &Aliases) {
         let mut section = "";
         for line in text.lines().map(str::trim) {
             if line.starts_with('[') {
@@ -471,7 +757,8 @@ impl MimeApps {
                 "[Removed Associations]" => &mut self.removed,
                 _ => continue,
             };
-            let have = list.entry(mime.trim().to_string()).or_default();
+            let key = aliases.canonical(mime.trim()).to_string();
+            let have = list.entry(key).or_default();
             for id in ids {
                 if !have.contains(&id) {
                     have.push(id);
@@ -481,16 +768,16 @@ impl MimeApps {
     }
 }
 
-/// The desktop ids `mimeinfo.cache` lists for `mime`, folder by folder.
-fn cached_ids(mime: &str, data: &[PathBuf]) -> Vec<String> {
+/// The desktop ids `mimeinfo.cache` lists for `mime` (or any of its aliases), folder by folder.
+fn cached_ids(mime: &str, data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
     let mut out = Vec::new();
     for d in data {
         let Ok(text) = std::fs::read_to_string(d.join("applications/mimeinfo.cache")) else { continue };
         for line in text.lines() {
             if let Some((m, ids)) = line.split_once('=')
-                && m == mime
+                && aliases.canonical(m.trim()) == mime
             {
-                out.extend(ids.split(';').filter(|i| !i.is_empty()).map(String::from));
+                out.extend(ids.split(';').map(str::trim).filter(|i| !i.is_empty()).map(String::from));
             }
         }
     }
@@ -563,43 +850,44 @@ pub(crate) fn name_keys(lang: &str) -> Vec<String> {
 
 /// The command lines that open `items` with `entry`: one when its `Exec` takes a list (`%F`, `%U`), else one per item.
 /// A command with no field code for files gets them at its end.
-pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>> {
+/// (The files' names are bytes, not always text: one that is not UTF-8 goes over as it is.)
+pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<OsString>> {
     let words = split_exec(&entry.exec);
     let takes_list = words.iter().any(|w| w == "%F" || w == "%U");
     let takes_one = words.iter().any(|w| w.contains("%f") || w.contains("%u"));
-    let build = |files: &[PathBuf]| -> Vec<String> {
+    let build = |files: &[PathBuf]| -> Vec<OsString> {
         let mut out = Vec::new();
         let mut placed = false;
         for w in &words {
             match w.as_str() {
                 "%F" | "%U" => {
-                    out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+                    out.extend(files.iter().map(|f| f.clone().into_os_string()));
                     placed = true;
                 }
                 "%i" => {
                     if !entry.icon.is_empty() {
                         out.push("--icon".into());
-                        out.push(entry.icon.clone());
+                        out.push(entry.icon.clone().into());
                     }
                 }
                 _ => {
-                    let mut s = String::new();
+                    let mut s = OsString::new();
                     let mut chars = w.chars().peekable();
                     while let Some(c) = chars.next() {
                         if c != '%' {
-                            s.push(c);
+                            s.push(c.encode_utf8(&mut [0; 4]));
                             continue;
                         }
                         match chars.next() {
-                            Some('%') => s.push('%'),
+                            Some('%') => s.push("%"),
                             Some('f') | Some('u') => {
                                 if let Some(f) = files.first() {
-                                    s.push_str(&f.to_string_lossy());
+                                    s.push(f);
                                 }
                                 placed = true;
                             }
-                            Some('c') => s.push_str(&entry.name),
-                            Some('k') => s.push_str(&entry.path.to_string_lossy()),
+                            Some('c') => s.push(&entry.name),
+                            Some('k') => s.push(&entry.path),
                             // deprecated (%d %D %n %N %v %m) and unknown codes are dropped
                             _ => {}
                         }
@@ -611,7 +899,7 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
             }
         }
         if !placed {
-            out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+            out.extend(files.iter().map(|f| f.clone().into_os_string()));
         }
         out
     };
@@ -620,6 +908,11 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
     } else {
         items.iter().map(|i| build(std::slice::from_ref(i))).collect()
     }
+}
+
+/// `argv` as a command line that runs it in the user's terminal, whose own part comes first.
+fn in_terminal(argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
+    Ok(crate::shell::in_terminal(Vec::new())?.into_iter().map(OsString::from).chain(argv).collect())
 }
 
 /// An `Exec` value split into words, read as GLib does: first the escapes every value of a desktop file can have (`\\` is a
@@ -762,6 +1055,19 @@ mod tests {
     fn a_single_file_code_starts_one_command_per_file() {
         let lines = command_lines(&entry("tool %u"), &files(&["/a.txt", "/b.txt"]));
         assert_eq!(lines, [vec!["tool", "/a.txt"], vec!["tool", "/b.txt"]]);
+    }
+
+    /// An old disk or archive can hold names that are not UTF-8. The program was given another name, one with \u{FFFD} in it, and said
+    /// that there is no such file.
+    #[test]
+    fn a_name_that_is_not_text_reaches_the_program_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let file = PathBuf::from(std::ffi::OsStr::from_bytes(b"/old/caf\xe9.txt"));
+        for exec in ["tool --file %f", "tool --file=%u", "tool --new %F", "tool --new %U", "tool --new"] {
+            let line = command_lines(&entry(exec), std::slice::from_ref(&file)).remove(0);
+            let last = line.last().unwrap().as_bytes();
+            assert!(last.ends_with(b"/old/caf\xe9.txt"), "{exec}: {line:?}");
+        }
     }
 
     #[test]
@@ -931,6 +1237,48 @@ mod tests {
     }
 
     #[test]
+    fn files_without_an_extension_get_programs_by_name_then_by_content() {
+        let root = scratch("no-ext");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::create_dir_all(root.join("applications")).unwrap();
+        std::fs::write(root.join("mime/globs2"), "50:text/x-makefile:makefile\n10:text/x-readme:readme*\n50:application/x-shared:lib[0-9]\n50:text/plain:*.txt\n").unwrap();
+        let mut magic = b"MIME-Magic\0\n[60:application/x-two]\n>0=\0\x02AB\n1>4=\0\x01C\n[50:application/pdf]\n>0=\0\x04%PDF+8\n".to_vec();
+        // (a number in the machine's own byte order, with a mask)
+        magic.extend(b"[40:application/x-word]\n>0=\0\x02\x12\x34&\xff\xff~2\n");
+        std::fs::write(root.join("mime/magic"), magic).unwrap();
+        for (id, mime) in [("editor", "text/plain"), ("reader", "application/pdf")] {
+            std::fs::write(root.join(format!("applications/{id}.desktop")), format!("[Desktop Entry]\nType=Application\nName={id}\nExec={id} %f\nMimeType={mime};\n")).unwrap();
+        }
+        std::fs::write(root.join("applications/mimeinfo.cache"), "[MIME Cache]\ntext/plain=editor.desktop;\napplication/pdf=reader.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![], data: vec![root.clone()] };
+        let word = 0x1234u16.to_ne_bytes();
+        let file = |name: &str, bytes: &[u8]| {
+            std::fs::write(root.join(name), bytes).unwrap();
+            root.join(name)
+        };
+        let kind = |p: PathBuf| items_type(&[p], &dirs.data);
+        assert_eq!(kind(file("Makefile", b"%PDF")).as_deref(), Some("text/x-makefile"), "the name goes first");
+        assert_eq!(kind(file("README", b"hello")).as_deref(), Some("text/x-readme"));
+        assert_eq!(kind(file("lib7", b"hello")).as_deref(), Some("application/x-shared"));
+        assert_eq!(kind(file("LICENSE", "Größe\n".as_bytes())).as_deref(), Some("text/plain"));
+        assert_eq!(kind(file(".profile", b"")).as_deref(), Some("text/plain"));
+        assert_eq!(kind(file("scan", b"\n\n%PDF-1.7")).as_deref(), Some("application/pdf"));
+        assert_eq!(kind(file("both", b"AB__C")).as_deref(), Some("application/x-two"));
+        assert_eq!(kind(file("half", b"AB__D")).as_deref(), Some("text/plain"), "a rule below has to fit too");
+        assert_eq!(kind(file("number", &word)).as_deref(), Some("application/x-word"));
+        assert_eq!(kind(file("data", b"a\0b")).as_deref(), Some("application/octet-stream"));
+        assert_eq!(kind(root.join("mime")), None, "a folder has no programs");
+        assert_eq!(kind(root.join("gone")), None);
+
+        let names = |e: &str| apps_for(e, &dirs).into_iter().map(|a| a.name).collect::<Vec<_>>();
+        assert_eq!(names("text/x-readme"), ["editor"]);
+        assert_eq!(names("application/pdf"), ["reader"]);
+        assert_eq!(items_type(&[root.join("LICENSE"), root.join(".profile")], &dirs.data).as_deref(), Some("text/plain"));
+        assert_eq!(items_type(&[root.join("LICENSE"), root.join("scan")], &dirs.data), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_program_for_the_terminal_is_known_as_one() {
         let text = |last: &str| format!("[Desktop Entry]\nType=Application\nName=Vim\nExec=vim %F\n{last}\n");
         assert!(parse_entry("vim.desktop", Path::new("/v"), &text("Terminal=true"), "").unwrap().terminal);
@@ -951,8 +1299,32 @@ mod tests {
         let dirs = Dirs { config: vec![], data: vec![root.clone()] };
         let all = all_apps(&dirs);
         assert!(all.iter().any(|e| e.id == "sub-viewer.desktop"), "a program in a subfolder has the folder in its id");
-        let names: Vec<String> = others(&["Editor".to_string()], all).into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = others(&["ed.desktop".to_string()], all).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["paint", "Viewer"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 3725: two versions of a program share one display name and differ by their desktop
+    /// id, so both stay in "Open with" and in "Choose another app".
+    #[test]
+    fn two_programs_with_one_name_are_told_apart_by_their_id() {
+        let root = scratch("same-name");
+        let apps = root.join("applications");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(root.join("mime/globs2"), "50:application/x-touchdesigner:*.toe\n").unwrap();
+        for (id, exec) in [("touch-2023.desktop", "touch2023"), ("touch-2024.desktop", "touch2024")] {
+            let body = format!("[Desktop Entry]\nType=Application\nName=TouchDesigner\nExec={exec} %f\n");
+            std::fs::write(apps.join(id), body).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\napplication/x-touchdesigner=touch-2023.desktop;touch-2024.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![], data: vec![root.clone()] };
+        let offered: Vec<String> = apps_for(".toe", &dirs).into_iter().map(|e| e.id).collect();
+        assert_eq!(offered, ["touch-2023.desktop", "touch-2024.desktop"]);
+        // the offered one is left out of "Choose another app" by its id, and the other stays even
+        // though its name is the same
+        let rest: Vec<String> = others(&["touch-2023.desktop".to_string()], all_apps(&dirs)).into_iter().map(|e| e.id).collect();
+        assert_eq!(rest, ["touch-2024.desktop"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -991,6 +1363,68 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("--x\n{}\n", file.display()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mime_aliases_share_handlers_respect_priority_and_update_together() {
+        let root = scratch("aliases");
+        let (cfg_user, cfg_sys) = (root.join("cfg-user"), root.join("cfg-sys"));
+        let (data_hi, data_lo) = (root.join("data-hi"), root.join("data-lo"));
+        for d in [&cfg_user, &cfg_sys, &data_hi.join("applications"), &data_lo.join("applications"), &data_lo.join("mime")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(data_lo.join("mime/globs2"), "50:video/matroska:*.mkv\n").unwrap();
+        std::fs::write(data_lo.join("mime/aliases"), "video/x-matroska video/matroska\n").unwrap();
+        std::fs::write(data_lo.join("mime/subclasses"), "video/matroska application/x-matroska\n").unwrap();
+        for (id, name) in [("kdenlive.desktop", "Kdenlive"), ("mpv.desktop", "mpv"), ("vlc.desktop", "VLC")] {
+            std::fs::write(data_lo.join("applications").join(id), format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %f\n")).unwrap();
+        }
+        std::fs::write(data_hi.join("applications/mimeinfo.cache"), "[MIME Cache]\nvideo/x-matroska=kdenlive.desktop;\n").unwrap();
+        std::fs::write(
+            data_lo.join("applications/mimeinfo.cache"),
+            "[MIME Cache]\nvideo/x-matroska=mpv.desktop;vlc.desktop;\napplication/x-matroska=mpv.desktop;\n",
+        )
+        .unwrap();
+        // Without a user default, the higher-priority cache's alias handler comes first (not the subclass's).
+        let dirs = Dirs { config: vec![cfg_user.clone(), cfg_sys.clone()], data: vec![data_hi, data_lo] };
+        let names = |d: &Dirs| apps_for(".mkv", d).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&dirs), ["Kdenlive", "mpv", "VLC"]);
+        // A higher-priority user entry under the alias beats a lower-priority system entry under the canonical name,
+        // and a removal under the alias hides that program too.
+        std::fs::write(cfg_sys.join("mimeapps.list"), "[Default Applications]\nvideo/matroska=vlc.desktop;\n").unwrap();
+        std::fs::write(
+            cfg_user.join("mimeapps.list"),
+            "[Default Applications]\nvideo/x-matroska=kdenlive.desktop;\n[Removed Associations]\nvideo/x-matroska=mpv.desktop;\n",
+        )
+        .unwrap();
+        assert_eq!(names(&dirs), ["Kdenlive", "VLC"]);
+        // Choosing mpv updates both the canonical type and its alias so xdg-mime / xdg-open querying video/x-matroska see it too.
+        set_default_in("mkv", "mpv.desktop", &dirs).unwrap();
+        let written = std::fs::read_to_string(cfg_user.join("mimeapps.list")).unwrap();
+        assert!(written.contains("video/matroska=mpv.desktop;"), "{written}");
+        assert!(written.contains("video/x-matroska=mpv.desktop;"), "{written}");
+        assert_eq!(default_app_in(Path::new("/x/clip.mkv"), &dirs).as_deref(), Some("mpv"));
+        assert_eq!(names(&dirs), ["mpv", "VLC", "Kdenlive"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cyclic_and_chained_mime_aliases_resolve_deterministically() {
+        let root = scratch("alias-cycles");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::write(
+            root.join("mime/aliases"),
+            "# real shared-mime-info cycle + chain\napplication/pkcs12 application/x-pkcs12\napplication/x-pkcs12 application/pkcs12\na/one a/two\na/two a/three\n",
+        )
+        .unwrap();
+        let aliases = Aliases::read(std::slice::from_ref(&root));
+        assert_eq!(aliases.canonical("application/pkcs12"), "application/pkcs12");
+        assert_eq!(aliases.canonical("application/x-pkcs12"), "application/pkcs12");
+        assert_eq!(aliases.names("application/pkcs12"), ["application/pkcs12", "application/x-pkcs12"]);
+        assert_eq!(aliases.names("application/x-pkcs12"), ["application/pkcs12", "application/x-pkcs12"]);
+        assert_eq!(aliases.canonical("a/one"), "a/three");
+        assert_eq!(aliases.names("a/one"), ["a/three", "a/one", "a/two"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

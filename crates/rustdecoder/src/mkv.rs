@@ -12,7 +12,8 @@
 //!
 //! Handled: unknown-size Segment and Clusters (live WebM), SimpleBlock and BlockGroup (a block
 //! group is a sync sample when it has no `ReferenceBlock`), Xiph, EBML and fixed-size lacing
-//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element.
+//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element,
+//! the turn a `Projection` gives a flat picture.
 //! Tracks with `ContentEncodings` (header stripping, compression, encryption) are listed but
 //! have no samples: their frames cannot be given as offset plus size.
 //!
@@ -31,7 +32,7 @@ const SAMPLES_MAX: usize = 50_000_000;
 /// Element payloads parsed in memory (Info, Tracks) are refused above this.
 const META_MAX: u64 = 64 << 20;
 
-mod id {
+pub(crate) mod id {
     pub const EBML: u32 = 0x1A45_DFA3;
     pub const SEGMENT: u32 = 0x1853_8067;
     pub const INFO: u32 = 0x1549_A966;
@@ -42,6 +43,11 @@ mod id {
     pub const SEEK_ID: u32 = 0x53AB;
     pub const SEEK_POSITION: u32 = 0x53AC;
     pub const CUES: u32 = 0x1C53_BB6B;
+    pub const ATTACHMENTS: u32 = 0x1941_A469;
+    pub const ATTACHED_FILE: u32 = 0x61A7;
+    pub const FILE_NAME: u32 = 0x466E;
+    pub const FILE_MIME_TYPE: u32 = 0x4660;
+    pub const FILE_DATA: u32 = 0x465C;
     pub const CUE_POINT: u32 = 0xBB;
     pub const CUE_TIME: u32 = 0xB3;
     pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
@@ -62,6 +68,12 @@ mod id {
     pub const CODEC_PRIVATE: u32 = 0x63A2;
     pub const CODEC_DELAY: u32 = 0x56AA;
     pub const CONTENT_ENCODINGS: u32 = 0x6D80;
+    pub const CONTENT_ENCODING: u32 = 0x6240;
+    pub const CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+    pub const CONTENT_ENCODING_TYPE: u32 = 0x5033;
+    pub const CONTENT_COMPRESSION: u32 = 0x5034;
+    pub const CONTENT_COMP_ALGO: u32 = 0x4254;
+    pub const CONTENT_COMP_SETTINGS: u32 = 0x4255;
     pub const VIDEO: u32 = 0xE0;
     pub const PIXEL_WIDTH: u32 = 0xB0;
     pub const PIXEL_HEIGHT: u32 = 0xBA;
@@ -73,6 +85,11 @@ mod id {
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER: u32 = 0x55BA;
     pub const PRIMARIES: u32 = 0x55BB;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_TYPE: u32 = 0x7671;
+    pub const PROJECTION_YAW: u32 = 0x7673;
+    pub const PROJECTION_PITCH: u32 = 0x7674;
+    pub const PROJECTION_ROLL: u32 = 0x7675;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -98,16 +115,16 @@ pub fn is_ebml(head: &[u8]) -> bool {
 
 // ------------------------------------------------------------------ buffered window
 
-struct Src<R> {
-    r: R,
-    len: u64,
-    buf: Vec<u8>,
-    base: u64,
+pub(crate) struct Src<R> {
+    pub(crate) r: R,
+    pub(crate) len: u64,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) base: u64,
 }
 
 impl<R: Read + Seek> Src<R> {
     /// `n` bytes at `pos` (fewer at the end of the file).
-    fn get(&mut self, pos: u64, n: usize) -> Result<&[u8]> {
+    pub(crate) fn get(&mut self, pos: u64, n: usize) -> Result<&[u8]> {
         if pos >= self.len {
             return Ok(&[]);
         }
@@ -126,7 +143,7 @@ impl<R: Read + Seek> Src<R> {
 }
 
 /// An element header: id, payload size (`None` = unknown), header length.
-fn header(b: &[u8]) -> Option<(u32, Option<u64>, usize)> {
+pub(crate) fn header(b: &[u8]) -> Option<(u32, Option<u64>, usize)> {
     let first = *b.first()?;
     let il = first.leading_zeros() as usize + 1;
     if il > 4 || b.len() < il {
@@ -164,7 +181,7 @@ fn uint(b: &[u8]) -> u64 {
 }
 
 /// A UTF-8 string element (trailing NULs are padding).
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).trim_end_matches('\0').trim().to_string()
 }
 
@@ -203,11 +220,14 @@ struct RawTrack {
     private: Vec<u8>,
     codec_delay_ns: u64,
     encoded: bool,
+    /// The bytes every frame starts with and the file leaves out.
+    stripped: Vec<u8>,
     width: u32,
     height: u32,
     display_width: u32,
     display_height: u32,
     colour: Option<Colour>,
+    rotation: u16,
     rate: f64,
     channels: u16,
     bits: u16,
@@ -224,6 +244,48 @@ fn pixel_aspect(t: &RawTrack) -> Option<(u32, u32)> {
     }
     let g = gcd(n, d).max(1);
     u32::try_from(n / g).ok().zip(u32::try_from(d / g).ok())
+}
+
+/// The bytes taken off the start of every frame, when that is all that was done to them: MKVToolNix did it by default for some years.
+/// `None` for frames that are packed (zlib and the like) or encrypted.
+fn stripped_header(encodings: &[u8]) -> Option<Vec<u8>> {
+    let all = children(encodings);
+    let [(id::CONTENT_ENCODING, one)] = all.as_slice() else { return None };
+    let (mut scope, mut kind, mut algo, mut start) = (1, 0, 0, Vec::new());
+    for (i, v) in children(one) {
+        match i {
+            id::CONTENT_ENCODING_SCOPE => scope = uint(v),
+            id::CONTENT_ENCODING_TYPE => kind = uint(v),
+            id::CONTENT_COMPRESSION => {
+                for (i, v) in children(v) {
+                    match i {
+                        id::CONTENT_COMP_ALGO => algo = uint(v),
+                        id::CONTENT_COMP_SETTINGS => start = v.to_vec(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // (scope 1: the frames, and only they; algorithm 3: header stripping, which takes a few bytes)
+    (scope == 1 && kind == 0 && algo == 3 && start.len() <= 1024).then_some(start)
+}
+
+/// Clockwise degrees (0, 90, 180, 270) from the `Projection` element, which is how a phone's upright video is kept in Matroska
+/// (#8672). A panorama (another type, or one that looks to the side) has none.
+fn rotation(projection: &[u8]) -> u16 {
+    let (mut flat, mut roll) = (true, 0.0);
+    for (i, v) in children(projection) {
+        match i {
+            id::PROJECTION_TYPE => flat &= uint(v) == 0,
+            id::PROJECTION_YAW | id::PROJECTION_PITCH => flat &= float(v) == 0.0,
+            // (counted the other way round, counter-clockwise)
+            id::PROJECTION_ROLL => roll = -float(v),
+            _ => {}
+        }
+    }
+    if flat { ((roll / 90.0).round() as i32).rem_euclid(4) as u16 * 90 } else { 0 }
 }
 
 fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
@@ -247,7 +309,10 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
                 id::CODEC_ID => t.codec_id = String::from_utf8_lossy(v).trim_end_matches('\0').to_string(),
                 id::CODEC_PRIVATE => t.private = v.to_vec(),
                 id::CODEC_DELAY => t.codec_delay_ns = uint(v),
-                id::CONTENT_ENCODINGS => t.encoded = true,
+                id::CONTENT_ENCODINGS => match stripped_header(v) {
+                    Some(start) => t.stripped = start,
+                    None => t.encoded = true,
+                },
                 id::VIDEO => {
                     for (i, v) in children(v) {
                         match i {
@@ -273,6 +338,7 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
                                 }
                                 t.colour = Some(c);
                             }
+                            id::PROJECTION => t.rotation = rotation(v),
                             _ => {}
                         }
                     }
@@ -302,6 +368,19 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
     out
 }
 
+/// The sound of telephones and security cameras: a byte a sample on the A-law or µ-law curve. Matroska has no name of its own for it
+/// and keeps the format header of a WAV file in the private data, which begins with the format's number and has the bits at 14 (#8671).
+fn on_a_curve(t: &RawTrack) -> Option<[u8; 4]> {
+    if t.codec_id != "A_MS/ACM" || t.private.get(14..16) != Some(&[8, 0]) {
+        return None;
+    }
+    match t.private.first_chunk::<2>()? {
+        [6, 0] => Some(crate::mp4::A_LAW),
+        [7, 0] => Some(crate::mp4::MU_LAW),
+        _ => None,
+    }
+}
+
 fn codec_of(t: &RawTrack) -> Codec {
     let cfg = t.private.clone();
     let c = t.codec_id.as_str();
@@ -320,6 +399,7 @@ fn codec_of(t: &RawTrack) -> Codec {
         "A_PCM/INT/BIG" => Codec::Pcm { bits: t.bits, float: false, big_endian: true },
         "A_PCM/FLOAT/IEEE" => Codec::Pcm { bits: t.bits, float: true, big_endian: false },
         _ if c.starts_with("A_AAC") => Codec::Aac { config: cfg },
+        _ if on_a_curve(t).is_some() => Codec::Pcm { bits: 8, float: false, big_endian: false },
         _ => Codec::Other,
     }
 }
@@ -330,10 +410,13 @@ fn fourcc_of(c: &str) -> [u8; 4] {
         "V_MPEGH/ISO/HEVC" => *b"hvc1",
         "V_VP9" => *b"vp09",
         "V_AV1" => *b"av01",
+        "V_MPEG2" => *b"mpg2",
+        "V_MPEG1" => *b"mpg1",
         "A_OPUS" => *b"Opus",
         "A_VORBIS" => *b"vorb",
         "A_FLAC" => *b"fLaC",
         "A_MPEG/L3" => *b".mp3",
+        "A_MPEG/L2" => *b"mp2 ",
         "A_AC3" => *b"ac-3",
         "A_EAC3" => *b"ec-3",
         _ if c.starts_with("A_AAC") => *b"mp4a",
@@ -537,12 +620,12 @@ pub fn with_part_at<T>(place: f64, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// Where the Cues element is, from a SeekHead's payload (positions count from the Segment's payload, `seg`).
-fn cues_position(seek_head: &[u8], seg: u64) -> Option<u64> {
+/// Where the top level element `wanted` is, from a SeekHead's payload (positions count from the Segment's payload, `seg`).
+pub(crate) fn listed_position(seek_head: &[u8], wanted: u32, seg: u64) -> Option<u64> {
     children(seek_head).into_iter().filter(|(i, _)| *i == id::SEEK).find_map(|(_, seek)| {
         let c = children(seek);
         let of = |want| c.iter().find(|(i, _)| *i == want).map(|(_, v)| uint(v));
-        (of(id::SEEK_ID)? == id::CUES as u64).then_some(())?;
+        (of(id::SEEK_ID)? == wanted as u64).then_some(())?;
         seg.checked_add(of(id::SEEK_POSITION)?)
     })
 }
@@ -640,7 +723,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             }
             id::CUES => cues = Some(pos),
             id::SEEK_HEAD if place.is_some() && cues.is_none() && sz.is_some_and(|z| z <= META_MAX) => {
-                cues = cues_position(s.get(dp, sz.unwrap_or(0) as usize)?, seg);
+                cues = listed_position(s.get(dp, sz.unwrap_or(0) as usize)?, id::CUES, seg);
             }
             id::INFO | id::TRACKS => {
                 let z = sz.ok_or(Error::Invalid("metadata of unknown size"))?;
@@ -695,7 +778,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                     r.ts
                 };
                 let ts = ts - delay;
-                samples.push(Sample { offset: r.offset, size: r.size, dts: ts, pts: ts, key: kind != Kind::Video || r.key });
+                samples.push(Sample { offset: r.offset, size: r.size.saturating_add(t.stripped.len() as u32), dts: ts, pts: ts, key: kind != Kind::Video || r.key });
             }
         }
         if kind == Kind::Video {
@@ -711,12 +794,17 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             id: t.number as u32,
             kind,
             // (8-bit sound is unsigned in Matroska)
-            fourcc: if t.codec_id.starts_with("A_PCM/INT") && t.bits == 8 { crate::mp4::PCM_U8 } else { fourcc_of(&t.codec_id) },
+            fourcc: match t.private.first_chunk::<4>() {
+                // (which of the ProRes kinds it is stands in the private data)
+                Some(kind) if t.codec_id == "V_PRORES" && !t.encoded => *kind,
+                _ if t.codec_id.starts_with("A_PCM/INT") && t.bits == 8 => crate::mp4::PCM_U8,
+                _ => on_a_curve(t).unwrap_or_else(|| fourcc_of(&t.codec_id)),
+            },
             codec: if t.encoded { Codec::Other } else { codec_of(t) },
             timescale: ticks,
             width: t.width,
             height: t.height,
-            rotation: 0,
+            rotation: t.rotation,
             channels: if kind == Kind::Audio { t.channels } else { 0 },
             sample_rate: if kind == Kind::Audio { rate } else { 0 },
             samples,
@@ -724,7 +812,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             default: t.default,
             codec_delay_ns: t.codec_delay_ns,
             par: pixel_aspect(t),
-            storage: crate::mp4::Storage::Plain,
+            storage: if t.stripped.is_empty() { crate::mp4::Storage::Plain } else { crate::mp4::Storage::Prefixed(t.stripped.as_slice().into()) },
             meta: crate::mp4::TrackMeta { language: if t.language_ietf.is_empty() { t.language.clone() } else { t.language_ietf.clone() }, name: t.name.clone() },
             discard_padding_ns: if kind == Kind::Audio { raws.iter().rev().find(|r| r.track == t.number).and_then(|r| r.discard).unwrap_or(0).max(0) as u64 } else { 0 },
         });

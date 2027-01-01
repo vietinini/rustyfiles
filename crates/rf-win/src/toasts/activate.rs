@@ -11,6 +11,7 @@
 //! Windows' built-in `winsqlite3.dll`, then dispatches:
 //! 1. `activationType="protocol"` with a safe protocol URI -> opens the URI through `ShellExecuteExW` on the STA shell thread.
 //! 2. Sender's registered `CustomActivator` (`INotificationActivationCallback::Activate`) for non-protocol toasts.
+//!    It is looked up in the registry and, for programs that name it there only, on their Start menu shortcut.
 //! 3. Packaged app with non-empty foreground `launch` arguments -> `IApplicationActivationManager::ActivateApplication`.
 //!
 //! PRIVACY: A toast's XML and `launch` string belong to the user and are never logged.
@@ -33,6 +34,7 @@ use crate::wide::wide;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 1;
 const BUSY_TIMEOUT_MS: c_int = 200;
 
@@ -65,15 +67,17 @@ impl fmt::Debug for ToastLaunch {
     }
 }
 
-/// Extracts `launch` and `activationType` from a raw UTF-8 toast XML payload stored in `wpndatabase.db`.
-pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
+/// The XML text of a payload as `wpndatabase.db` stores it, `None` when it is empty or not UTF-8.
+pub(super) fn toast_xml(payload: &[u8]) -> Option<&str> {
     let end = payload.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let text = std::str::from_utf8(&payload[..end]).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
-    if text.is_empty() {
-        return None;
-    }
-    let doc = roxmltree::Document::parse(text).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// Extracts `launch` and `activationType` from a raw UTF-8 toast XML payload stored in `wpndatabase.db`.
+pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
+    let doc = roxmltree::Document::parse(toast_xml(payload)?).ok()?;
     let root = doc.root_element();
     if !root.has_tag_name("toast") {
         return None;
@@ -155,7 +159,7 @@ pub fn parse_guid(text: &str) -> Option<GUID> {
     Some(GUID::from_values(data1, data2, data3, data4))
 }
 
-// ------------------------------------------------------------------ winsqlite3.dll (read-only lookup on click)
+// ------------------------------------------------------------------ winsqlite3.dll (read-only: the lookup on click, and the list in `store`)
 
 type FnOpenV2 = unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type FnClose = unsafe extern "system" fn(*mut c_void) -> c_int;
@@ -165,6 +169,8 @@ type FnBindInt64 = unsafe extern "system" fn(*mut c_void, c_int, i64) -> c_int;
 type FnStep = unsafe extern "system" fn(*mut c_void) -> c_int;
 type FnColumnBlob = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_void;
 type FnColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+type FnColumnInt64 = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
+type FnColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
 type FnFinalize = unsafe extern "system" fn(*mut c_void) -> c_int;
 
 struct SqliteApi {
@@ -176,6 +182,8 @@ struct SqliteApi {
     step: FnStep,
     column_blob: FnColumnBlob,
     column_bytes: FnColumnBytes,
+    column_int64: FnColumnInt64,
+    column_text: FnColumnText,
     finalize: FnFinalize,
 }
 
@@ -195,6 +203,8 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
                 step: std::mem::transmute::<_, FnStep>(sym(s!("sqlite3_step"))?),
                 column_blob: std::mem::transmute::<_, FnColumnBlob>(sym(s!("sqlite3_column_blob"))?),
                 column_bytes: std::mem::transmute::<_, FnColumnBytes>(sym(s!("sqlite3_column_bytes"))?),
+                column_int64: std::mem::transmute::<_, FnColumnInt64>(sym(s!("sqlite3_column_int64"))?),
+                column_text: std::mem::transmute::<_, FnColumnText>(sym(s!("sqlite3_column_text"))?),
                 finalize: std::mem::transmute::<_, FnFinalize>(sym(s!("sqlite3_finalize"))?),
             })
         })();
@@ -236,43 +246,91 @@ impl Drop for StmtGuard {
     }
 }
 
+/// An SQLite database opened for reading only.
+pub(super) struct ReadOnlyDb(DbGuard);
+
+impl ReadOnlyDb {
+    pub(super) fn open(db_path: &Path) -> Option<ReadOnlyDb> {
+        let api = sqlite_api()?;
+        let path_c = CString::new(db_path.to_str()?).ok()?;
+        let mut db = std::ptr::null_mut();
+        // SAFETY: `path_c` is NUL-terminated UTF-8; `db` is always closed by `DbGuard` even if open fails.
+        let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
+        let db_guard = DbGuard { api, db };
+        if rc != SQLITE_OK || db_guard.db.is_null() {
+            return None;
+        }
+        unsafe {
+            (api.busy_timeout)(db_guard.db, BUSY_TIMEOUT_MS);
+        }
+        Some(ReadOnlyDb(db_guard))
+    }
+
+    /// Runs `sql` (with `arg` as `?1`) and gives each row to `row`. `None` when it cannot be run or breaks off before the last row.
+    pub(super) fn each(&self, sql: &str, arg: Option<i64>, mut row: impl FnMut(&DbRow)) -> Option<()> {
+        let DbGuard { api, db } = &self.0;
+        let sql = CString::new(sql).ok()?;
+        let mut stmt = std::ptr::null_mut();
+        // SAFETY: `sql` is NUL-terminated UTF-8; `stmt` is finalized before the database closes, which `self` keeps open.
+        let rc = unsafe { (api.prepare_v2)(*db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
+        let stmt = StmtGuard { api, stmt };
+        if rc != SQLITE_OK || stmt.stmt.is_null() {
+            return None;
+        }
+        // SAFETY: `stmt` is a live statement of this thread for the whole loop.
+        unsafe {
+            if let Some(arg) = arg
+                && (api.bind_int64)(stmt.stmt, 1, arg) != SQLITE_OK
+            {
+                return None;
+            }
+            loop {
+                match (api.step)(stmt.stmt) {
+                    SQLITE_ROW => row(&DbRow(&stmt)),
+                    SQLITE_DONE => return Some(()),
+                    _ => return None,
+                }
+            }
+        }
+    }
+}
+
+/// The row a statement stands on. Only [`ReadOnlyDb::each`] makes one, so its columns can be read.
+pub(super) struct DbRow<'a>(&'a StmtGuard);
+
+impl DbRow<'_> {
+    pub(super) fn int(&self, column: c_int) -> i64 {
+        // SAFETY: the statement stands on a row (see the type).
+        unsafe { (self.0.api.column_int64)(self.0.stmt, column) }
+    }
+
+    pub(super) fn bytes(&self, column: c_int) -> Vec<u8> {
+        // SAFETY: as above; the pointer is good for `column_bytes` bytes until the next step, and they are copied here.
+        unsafe { self.copy((self.0.api.column_blob)(self.0.stmt, column) as *const u8, column) }
+    }
+
+    /// Empty for NULL.
+    pub(super) fn text(&self, column: c_int) -> String {
+        // SAFETY: as above; `column_text` is asked before `column_bytes`, which then counts the UTF-8 bytes.
+        let bytes = unsafe { self.copy((self.0.api.column_text)(self.0.stmt, column), column) };
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    unsafe fn copy(&self, ptr: *const u8, column: c_int) -> Vec<u8> {
+        unsafe {
+            let len = (self.0.api.column_bytes)(self.0.stmt, column);
+            if ptr.is_null() || len <= 0 { Vec::new() } else { std::slice::from_raw_parts(ptr, len as usize).to_vec() }
+        }
+    }
+}
+
 /// Reads and parses the XML payload of toast `id` from the SQLite database at `db_path` in read-only mode.
 fn read_launch_from_db(db_path: &Path, id: u32) -> Option<ToastLaunch> {
-    let api = sqlite_api()?;
-    let path_c = CString::new(db_path.to_str()?).ok()?;
-    let mut db = std::ptr::null_mut();
-    // SAFETY: `path_c` is NUL-terminated UTF-8; `db` is always closed by `DbGuard` even if open fails.
-    let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
-    let db_guard = DbGuard { api, db };
-    if rc != SQLITE_OK || db_guard.db.is_null() {
-        return None;
-    }
-    unsafe {
-        (api.busy_timeout)(db_guard.db, BUSY_TIMEOUT_MS);
-    }
-    const SQL: &[u8] = b"SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast' LIMIT 1\0";
-    let mut stmt = std::ptr::null_mut();
-    // SAFETY: `SQL` is NUL-terminated static UTF-8; `stmt` is dropped before `db_guard`.
-    let rc = unsafe { (api.prepare_v2)(db_guard.db, SQL.as_ptr() as *const c_char, -1, &mut stmt, std::ptr::null_mut()) };
-    let stmt_guard = StmtGuard { api, stmt };
-    if rc != SQLITE_OK || stmt_guard.stmt.is_null() {
-        return None;
-    }
-    unsafe {
-        if (api.bind_int64)(stmt_guard.stmt, 1, i64::from(id)) != SQLITE_OK {
-            return None;
-        }
-        if (api.step)(stmt_guard.stmt) != SQLITE_ROW {
-            return None;
-        }
-        let ptr = (api.column_blob)(stmt_guard.stmt, 0);
-        let len = (api.column_bytes)(stmt_guard.stmt, 0);
-        if ptr.is_null() || len <= 0 {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr as *const u8, len as usize);
-        parse_toast_xml(bytes)
-    }
+    let mut launch = None;
+    ReadOnlyDb::open(db_path)?.each("SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast' LIMIT 1", Some(i64::from(id)), |r| {
+        launch = parse_toast_xml(&r.bytes(0));
+    })?;
+    launch
 }
 
 /// Reads the `<toast>` activation attributes for notification `id` from Windows' live `wpndatabase.db`.
@@ -298,6 +356,41 @@ pub fn custom_activator_clsid(app_id: &str) -> Option<GUID> {
     let app_id = app_id.trim();
     read_custom_activator_from(windows_registry::CURRENT_USER, r"Software\Classes\AppUserModelId", app_id)
         .or_else(|| read_custom_activator_from(windows_registry::LOCAL_MACHINE, r"SOFTWARE\Classes\AppUserModelId", app_id))
+}
+
+/// The handler a desktop program names on its Start menu shortcut and nowhere else (`System.AppUserModel.ToastActivatorCLSID`), as
+/// Chrome, Edge and Discord do. The first of `links` that is `app_id`'s and has one. Reads files: only on a click.
+fn shortcut_activator(app_id: &str, links: impl IntoIterator<Item = std::path::PathBuf>) -> Option<GUID> {
+    crate::shell::ensure_com();
+    links.into_iter().find_map(|link| activator_of_link(&link, app_id))
+}
+
+/// The notification handler the shortcut `link` names, when it is one of `app_id`.
+fn activator_of_link(link: &Path, app_id: &str) -> Option<GUID> {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoTaskMemFree, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::Interface;
+    let path = wide(link);
+    // SAFETY: COM is ready on this thread (`shortcut_activator`); `path` is NUL-terminated and outlives `Load`; each string is freed once.
+    unsafe {
+        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        shell_link.cast::<IPersistFile>().ok()?.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let store: IPropertyStore = shell_link.cast().ok()?;
+        let text = |key| {
+            let v = store.GetValue(key).ok()?;
+            let p = PropVariantToStringAlloc(&v).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        };
+        if !text(&PKEY_AppUserModel_ID)?.eq_ignore_ascii_case(app_id) {
+            return None;
+        }
+        parse_guid(&text(&PKEY_AppUserModel_ToastActivatorCLSID)?)
+    }
 }
 
 #[repr(C)]
@@ -423,6 +516,18 @@ pub fn activate_toast(id: u32, app_id: &str) -> bool {
         }
     }
 
+    // ... or named on the program's shortcut only: Chrome's news, Discord's messages. Only with the text it wrote into the notification:
+    // without it the handler has nothing to open, and the program's window is the better answer.
+    if let Some(info) = &info
+        && allow_custom
+        && !info.launch.is_empty()
+        && crate::plm::family_of_aumid(app_id).is_none()
+        && let Some(clsid) = shortcut_activator(app_id, crate::apps::start_menu_links())
+        && invoke_custom_activator(&clsid, app_id, &info.launch)
+    {
+        return true;
+    }
+
     // 3. Packaged app with non-empty foreground `launch` arguments.
     if let Some(info) = &info
         && info.activation_type == ActivationType::Foreground
@@ -439,7 +544,7 @@ pub fn activate_toast(id: u32, app_id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::path::PathBuf;
 
@@ -462,6 +567,42 @@ mod tests {
         let dbg = format!("{parsed:?}");
         assert!(!dbg.contains("sharedAccessToken"), "{dbg}");
         assert!(!dbg.contains("ms-screensketch"), "{dbg}");
+    }
+
+    /// Chrome, Edge and Discord name their handler on the shortcut only: one is written here and read back.
+    #[test]
+    fn a_handler_named_on_the_shortcut_is_found() {
+        use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
+        use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromCLSID, PROPVARIANT};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-toast-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = GUID::from_u128(0xa2c6cb58_c076_425c_acb7_6d19d64428cd);
+        let write = |name: &str, id: &str, with: bool| {
+            let path = dir.join(name);
+            let w = crate::wide::wide(&path);
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(w!("C:\\Windows\\notepad.exe")).unwrap();
+                let store: IPropertyStore = link.cast().unwrap();
+                store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id)).unwrap();
+                if with {
+                    store.SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &InitPropVariantFromCLSID(&handler).unwrap()).unwrap();
+                }
+                store.Commit().unwrap();
+                link.cast::<IPersistFile>().unwrap().Save(PCWSTR(w.as_ptr()), true).unwrap();
+            }
+            path
+        };
+        let links = [write("other.lnk", "Other", true), write("plain.lnk", "Browser", false), write("browser.lnk", "Browser", true)];
+        assert_eq!(super::shortcut_activator("browser", links.clone()), Some(handler));
+        assert_eq!(super::shortcut_activator("Nobody", links.clone()), None);
+        assert_eq!(super::shortcut_activator("Browser", links[..2].to_vec()), None, "a shortcut that names none");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -578,57 +719,65 @@ mod tests {
         assert_eq!(read_custom_activator_from(windows_registry::CURRENT_USER, &base, r"Bad\Subkey"), None);
     }
 
-    #[test]
-    fn reads_toast_xml_from_sqlite_database_via_winsqlite3() {
-        type FnExec = unsafe extern "system" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void, *mut *mut c_char) -> c_int;
-        const SQLITE_OPEN_READWRITE: c_int = 2;
-        const SQLITE_OPEN_CREATE: c_int = 4;
+    /// A database in the temp folder made with `sql`, deleted when dropped.
+    pub(in crate::toasts) struct TestDb(PathBuf);
 
-        struct FileGuard(PathBuf);
-        impl Drop for FileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+    impl TestDb {
+        pub(in crate::toasts) fn new(name: &str, sql: &str) -> TestDb {
+            type FnExec = unsafe extern "system" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void, *mut *mut c_char) -> c_int;
+            const SQLITE_OPEN_READWRITE: c_int = 2;
+            const SQLITE_OPEN_CREATE: c_int = 4;
 
-        let api = sqlite_api().expect("winsqlite3.dll must load from System32");
-        let dll = unsafe { crate::load_system_dll(w!("winsqlite3.dll")).expect("winsqlite3.dll") };
-        let exec: FnExec = unsafe { std::mem::transmute(GetProcAddress(dll, s!("sqlite3_exec")).expect("sqlite3_exec")) };
-
-        let db_path = std::env::temp_dir().join(format!("rf-toast-activate-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
-        let _guard = FileGuard(db_path.clone());
-
-        let path_c = CString::new(db_path.to_str().expect("utf-8 temp path")).unwrap();
-        let mut db = std::ptr::null_mut();
-        let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, std::ptr::null()) };
-        assert_eq!(rc, SQLITE_OK);
-        {
+            let api = sqlite_api().expect("winsqlite3.dll must load from System32");
+            let dll = unsafe { crate::load_system_dll(w!("winsqlite3.dll")).expect("winsqlite3.dll") };
+            let exec: FnExec = unsafe { std::mem::transmute(GetProcAddress(dll, s!("sqlite3_exec")).expect("sqlite3_exec")) };
+            let file = TestDb(std::env::temp_dir().join(format!("rf-toast-{name}-{}.db", std::process::id())));
+            let _ = std::fs::remove_file(&file.0);
+            let path_c = CString::new(file.0.to_str().expect("utf-8 temp path")).unwrap();
+            let mut db = std::ptr::null_mut();
+            let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, std::ptr::null()) };
             let db_guard = DbGuard { api, db };
-            let sql = CString::new(
-                "CREATE TABLE Notification (Id INTEGER PRIMARY KEY, Type TEXT, Payload BLOB);\
-                 INSERT INTO Notification (Id, Type, Payload) VALUES (101, 'toast', CAST('<toast launch=\"ms-screensketch:edit?isTemporary=true&amp;token=xyz\" activationType=\"protocol\"/>' AS BLOB));\
-                 INSERT INTO Notification (Id, Type, Payload) VALUES (102, 'toast', CAST('<toast scenario=''reminder'' launch=''action=open''/>' AS BLOB));\
-                 INSERT INTO Notification (Id, Type, Payload) VALUES (103, 'tile', CAST('<toast launch=\"ms-screensketch:wrong\" activationType=\"protocol\"/>' AS BLOB));",
-            )
-            .unwrap();
+            assert_eq!(rc, SQLITE_OK);
+            let sql = CString::new(sql).unwrap();
             let rc = unsafe { exec(db_guard.db, sql.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
             assert_eq!(rc, SQLITE_OK);
+            file
         }
 
+        pub(in crate::toasts) fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn reads_toast_xml_from_sqlite_database_via_winsqlite3() {
+        let db = TestDb::new(
+            "activate",
+            "CREATE TABLE Notification (Id INTEGER PRIMARY KEY, Type TEXT, Payload BLOB);\
+             INSERT INTO Notification (Id, Type, Payload) VALUES (101, 'toast', CAST('<toast launch=\"ms-screensketch:edit?isTemporary=true&amp;token=xyz\" activationType=\"protocol\"/>' AS BLOB));\
+             INSERT INTO Notification (Id, Type, Payload) VALUES (102, 'toast', CAST('<toast scenario=''reminder'' launch=''action=open''/>' AS BLOB));\
+             INSERT INTO Notification (Id, Type, Payload) VALUES (103, 'tile', CAST('<toast launch=\"ms-screensketch:wrong\" activationType=\"protocol\"/>' AS BLOB));",
+        );
+
         assert_eq!(
-            read_launch_from_db(&db_path, 101),
+            read_launch_from_db(db.path(), 101),
             Some(ToastLaunch {
                 launch: "ms-screensketch:edit?isTemporary=true&token=xyz".into(),
                 activation_type: ActivationType::Protocol,
             })
         );
         assert_eq!(
-            read_launch_from_db(&db_path, 102),
+            read_launch_from_db(db.path(), 102),
             Some(ToastLaunch { launch: "action=open".into(), activation_type: ActivationType::Foreground })
         );
         // Non-toast rows and missing ids return None.
-        assert_eq!(read_launch_from_db(&db_path, 103), None);
-        assert_eq!(read_launch_from_db(&db_path, 999), None);
+        assert_eq!(read_launch_from_db(db.path(), 103), None);
+        assert_eq!(read_launch_from_db(db.path(), 999), None);
     }
 }

@@ -15,7 +15,7 @@ impl Global for KeyCapture {}
 const MODIFIER_KEYS: [&str; 6] = ["control", "shift", "alt", "platform", "function", ""];
 
 /// GPUI keystroke string (`ctrl-shift-k`) from a keystroke, or `None` for a modifier-only press.
-fn keys_of(k: &Keystroke) -> Option<String> {
+pub(crate) fn keys_of(k: &Keystroke) -> Option<String> {
     if MODIFIER_KEYS.contains(&k.key.as_str()) {
         return None;
     }
@@ -55,6 +55,9 @@ pub fn pretty(keys: &str) -> String {
     if is_cleared(keys) {
         return "—".into();
     }
+    if keys == rf_win::hotkey::DOUBLE_CTRL {
+        return "Ctrl, Ctrl".into();
+    }
     // "ctrl--" means Ctrl + minus: keep the trailing '-' as the key
     if let Some(mods) = keys.strip_suffix("--") {
         let head = pretty(mods);
@@ -79,7 +82,9 @@ pub fn pretty(keys: &str) -> String {
 /// Installs the interceptor once at startup.
 pub fn init(cx: &mut App) {
     cx.set_global(KeyCapture::default());
-    cx.intercept_keystrokes(|ev, window, cx| {
+    // when Ctrl was last tapped while HyperSearch's shortcut is recorded
+    let tapped = std::cell::Cell::new(None::<std::time::Instant>);
+    cx.intercept_keystrokes(move |ev, window, cx| {
         let Some((action, started)) = cx.global::<KeyCapture>().0.clone() else { return };
         let quick_search = action == crate::quick_search::CAPTURE_ACTION;
         let usb_stop = action == crate::usb_hotkey::CAPTURE_ACTION;
@@ -102,11 +107,36 @@ pub fn init(cx: &mut App) {
             window.refresh();
             return;
         }
+        if action == crate::quick_search::PREVIEW_CAPTURE {
+            // the keys of the preview in HyperSearch: a setting, used in that window only; Delete or Backspace alone takes them away
+            let clear = matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+            let Some(keys) = (if clear { Some(String::new()) } else { keys_of(&ev.keystroke).filter(|k| crate::quick_search::preview_can_have(k)) }) else { return };
+            cx.global_mut::<KeyCapture>().0 = None;
+            crate::settings::update(cx, |s| s.quick_search_preview_keys = keys);
+            window.refresh();
+            return;
+        }
         // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's); one that has none gets the
         // key itself (issue 6080)
         let none = has_no_keys(&action, cx.global::<crate::settings::Settings>().keybindings.keys_of(&action));
-        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
-        let Some(keys) = (if clear { Some(cleared_key(&action)) } else { keys_of(&ev.keystroke) }) else { return };
+        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified()
+            && !(ev.keystroke.key == "delete" && del_alone(&action, own));
+        // Ctrl twice is a shortcut for HyperSearch alone (Windows' hotkeys take no modifier by itself, and only its one is heard in
+        // another way). More time than when it is used: the keys are being tried out here
+        let taps = tapped.take().filter(|t| *t > started && t.elapsed() < std::time::Duration::from_millis(800));
+        let ctrl = cfg!(windows) && quick_search && ev.keystroke.key == "control";
+        let twice = ctrl && taps.is_some();
+        if ctrl && !twice {
+            tapped.set(Some(std::time::Instant::now()));
+        }
+        let recorded = if clear {
+            Some(cleared_key(&action))
+        } else if twice {
+            Some(rf_win::hotkey::DOUBLE_CTRL.to_string())
+        } else {
+            keys_of(&ev.keystroke)
+        };
+        let Some(keys) = recorded else { return };
         cx.global_mut::<KeyCapture>().0 = None;
         if quick_search {
             // the quick search's global shortcut: a setting, not an action binding
@@ -134,9 +164,18 @@ pub fn init(cx: &mut App) {
 
 /// Whether Delete, pressed while `action` is recorded, sets its built-in Del again instead of taking the shortcut away: only for a
 /// command that has Del of its own (Move to Recycle Bin), and only once it was changed or cleared (`own`). On an unchanged one
-/// Delete still clears.
+/// Delete sets Del alone where second keys stand beside it (see `del_alone`) and clears otherwise.
 fn del_comes_back(action: &str, own: bool) -> bool {
     own && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+}
+
+/// Whether Delete pressed while an unchanged `action` is recorded sets Del alone instead of taking the shortcut away:
+/// only for a command that has Del of its own and second keys besides (Move to Recycle Bin and its Ctrl+D in issue 8378).
+/// Recording Del alone frees the second keys for another command. Backspace and the row button still take it away.
+fn del_alone(action: &str, own: bool) -> bool {
+    !own
+        && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+        && SECOND_KEYS.iter().any(|(_, a)| *a == action)
 }
 
 /// Whether `action` has no shortcut now: `own`, the user's entry for it, is the cleared one, or there is neither one nor a built-in
@@ -311,6 +350,28 @@ pub fn row_keys(action: &str, primary: &str, custom: Option<&str>) -> String {
     }
 }
 
+/// The command that Backspace alone runs in the file list, by its action name: Back, or Up to the parent folder with the switch "Go
+/// to the parent folder with Backspace". `None` once the user gave Backspace to a command: it is that command's own shortcut then (issue 6080).
+pub fn backspace_command(s: &crate::settings::Settings) -> Option<&'static str> {
+    (!crate::actions::backspace_is_taken(s)).then_some(if s.backspace_to_parent { "GoUp" } else { "GoBack" })
+}
+
+/// The keys in a command's row in Settings: [`row_keys`], and Backspace for the command it runs (`backspace`, from
+/// [`backspace_command`]). Also beside the user's own keys, as those do not replace it.
+///
+/// WHY (issue 6322): nothing on the page said that Backspace goes back, or that it stops once another command has it. From then on
+/// only that command shows it, and no clash is marked: giving it away is meant (issue 6080), and only taking it back would clear the mark.
+pub fn row_keys_with_backspace(action: &str, primary: &str, custom: Option<&str>, backspace: Option<&str>) -> String {
+    let keys = row_keys(action, primary, custom);
+    if backspace != Some(action) {
+        keys
+    } else if keys.is_empty() || custom.is_some_and(is_cleared) {
+        pretty("backspace")
+    } else {
+        format!("{keys} / {}", pretty("backspace"))
+    }
+}
+
 /// The keys a menu shows beside a command it lists with its built-in keys `built_in` ("Ctrl+Shift+C"): the user's own when Settings ›
 /// Keyboard shortcuts gave the command some (they replace the built-in ones, `actions::bind_defaults`), else `built_in`.
 pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
@@ -320,6 +381,11 @@ pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
         .and_then(|(_, action)| custom_keys(action, cx))
         .map(|keys| pretty(&keys).into())
         .unwrap_or_else(|| built_in.into())
+}
+
+/// A menu row's keys for a command that has none of its own: the ones the user gave it, else nothing.
+pub fn given_keys(action: &str, cx: &App) -> SharedString {
+    custom_keys(action, cx).filter(|keys| !is_cleared(keys)).map(|keys| pretty(&keys)).unwrap_or_default().into()
 }
 
 /// A button's tooltip with the keys its command has now (issue 6326: a changed shortcut went on showing the built-in one): "Yenile  (F5)"
@@ -536,6 +602,53 @@ mod tests {
         assert!(!super::del_comes_back("NewTab", true));
     }
 
+    /// Issue 8378: Ctrl+D could not be given to Duplicate because Delete could not be set to Del alone.
+    #[test]
+    fn del_alone_frees_the_second_keys_of_the_command_that_has_del() {
+        assert!(super::del_alone("DeleteItems", false));
+        assert!(!super::del_alone("DeleteItems", true), "changed or cleared: Delete gives the built in keys back");
+        assert!(!super::del_alone("NewTab", false));
+        assert!(!super::del_alone("Refresh", false), "second keys but no Del of its own");
+        let entries = crate::command_palette::shortcut_entries();
+        let custom = |a: &str| match a {
+            "DeleteItems" => Some("delete".to_string()),
+            "DuplicateItems" => Some("ctrl-d".to_string()),
+            _ => None,
+        };
+        assert!(super::conflicts(&entries, &custom).is_empty());
+    }
+
+    /// Issue 6322: Backspace goes back, and the page did not say so. The command it runs shows it, whatever other keys that command has,
+    /// until another command has Backspace.
+    #[test]
+    fn the_command_backspace_runs_shows_it_in_its_row() {
+        let mut s = crate::settings::Settings::default();
+        let row = |s: &crate::settings::Settings, action: &str, primary: &str| {
+            super::row_keys_with_backspace(action, primary, s.keybindings.keys_of(action), super::backspace_command(s))
+        };
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back / Backspace");
+        assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑");
+        // the switch gives it to the parent folder
+        s.backspace_to_parent = true;
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back");
+        assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑ / Backspace");
+        s.backspace_to_parent = false;
+        // it goes back also when Back has another shortcut, or none
+        s.keybindings.record("f9", "GoBack");
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "F9 / Backspace");
+        s.keybindings.record(&super::cleared_key("GoBack"), "GoBack");
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Backspace");
+        s.keybindings.remove("GoBack");
+        // given to another command, it is only that one's, with the switch on or off
+        s.keybindings.record("backspace", "NewTab");
+        for parent in [false, true] {
+            s.backspace_to_parent = parent;
+            assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back");
+            assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑");
+            assert_eq!(row(&s, "NewTab", "Ctrl+T"), "Backspace");
+        }
+    }
+
     /// Issue 6080: Delete and Backspace take a shortcut away, so they can be recorded only for a command that has none.
     #[test]
     fn a_command_has_no_keys_when_cleared_or_without_a_built_in_shortcut() {
@@ -678,5 +791,6 @@ mod tests {
         assert_eq!(pretty("alt-f4"), "Alt+F4");
         assert_eq!(pretty("ctrl-pageup"), "Ctrl+Pageup");
         assert_eq!(pretty("ctrl--"), "Ctrl+-");
+        assert_eq!(pretty(rf_win::hotkey::DOUBLE_CTRL), "Ctrl, Ctrl");
     }
 }

@@ -53,7 +53,7 @@ pub struct DirItem {
     pub system: bool,
     /// Windows marks the folder as customised (read-only or system): it may have an icon of its own, which the tree shows (issue 65).
     pub own_icon: bool,
-    /// Known to hold no folder (a look inside when its parent was listed): no arrow before it is opened, as in Explorer
+    /// Known to hold no folder (a look inside, when its parent was listed or it changed): no arrow before it is opened, as in Explorer
     /// (discussion 1232). False when it was not looked at (a network drive, a cloud placeholder, a link, too many siblings).
     pub leaf: bool,
 }
@@ -249,9 +249,13 @@ pub struct NavTree {
 }
 
 /// The key a path is compared by: lower case, backslashes, no verbatim prefix, no trailing
-/// separator (a drive root keeps one: `c:\`).
+/// separator (a drive root keeps one: `c:\`). A path of a Linux disk keeps its letters: "Work" and
+/// "work" are two folders there.
 pub fn norm(p: &Path) -> String {
     let s = p.to_string_lossy();
+    if cfg!(target_os = "linux") && s.starts_with('/') {
+        return s.replace('/', "\\").trim_end_matches('\\').to_string();
+    }
     let s = s.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&s);
     let t = s.replace('/', "\\").to_lowercase();
     let t = t.trim_end_matches('\\');
@@ -262,12 +266,19 @@ pub fn norm(p: &Path) -> String {
     }
 }
 
+/// A name in the folder whose key is `parent_key`, as [`norm`] writes it. (Of the keys, only those of a Linux disk are empty,
+/// for its root, or begin with one backslash: a share's begins with two.)
+fn name_in(parent_key: &str, name: &str) -> String {
+    let linux_disk = parent_key.is_empty() || parent_key.starts_with('\\') && !parent_key.starts_with(r"\\");
+    if cfg!(target_os = "linux") && linux_disk { name.to_string() } else { name.to_lowercase() }
+}
+
 fn child_key(parent_key: &str, name: &str) -> String {
-    format!("{}\\{}", parent_key.trim_end_matches('\\'), name.to_lowercase())
+    format!("{}\\{}", parent_key.trim_end_matches('\\'), name_in(parent_key, name))
 }
 
 /// Is `key` the folder `root` or somewhere below it?
-fn is_under(root: &str, key: &str) -> bool {
+pub fn is_under(root: &str, key: &str) -> bool {
     let r = root.trim_end_matches('\\');
     key == root || (key.len() > r.len() && key.starts_with(r) && key.as_bytes()[r.len()] == b'\\')
 }
@@ -567,6 +578,11 @@ impl NavTree {
         }
     }
 
+    /// Whether the folder `dir` has a closed row.
+    pub fn has_closed(&self, dir: &Path) -> bool {
+        self.index.get(&norm(dir)).is_some_and(|ids| ids.iter().any(|&id| self.live(id) && !self.nodes[id as usize].expanded && self.row_index(id).is_some()))
+    }
+
     /// When a node is Loading, the moment it started (for the caller's "wake up when it turns slow" timer).
     pub fn loading_since(&self, id: NodeId) -> Option<u64> {
         match self.nodes.get(id as usize).map(|n| &n.load) {
@@ -748,6 +764,47 @@ impl NavTree {
         true
     }
 
+    /// Closes every open folder that is not on the way to the open one (the follow rule's "Close the other branches", issue 6866). What
+    /// stays open is one branch: from the root the open folder is shown under, down to the folder itself; the folder stays as it is and
+    /// the ones open below it close. The profile folder and its drive can both lead to it: only the branch it is marked in stays.
+    /// Whether anything was closed.
+    ///
+    /// Nothing is closed when no folder is open (Home) or none of the roots leads to it (a network path): the tree has no branch to
+    /// show in place of the ones that would go. Not closed "by the user": the next navigation may open these branches again at once.
+    pub fn close_others(&mut self, now_ms: u64) -> bool {
+        let Some(key) = self.selected_key.clone() else { return false };
+        let Some(keep) = self.selected_id().map(|id| self.root_of(id)).or_else(|| self.root_for(&key)) else { return false };
+        let others: Vec<NodeId> = (0..self.nodes.len() as NodeId)
+            .filter(|&id| {
+                let n = &self.nodes[id as usize];
+                n.live && n.expanded && !(is_under(&n.key, &key) && self.root_of(id) == keep)
+            })
+            .collect();
+        if others.is_empty() {
+            return false;
+        }
+        for id in others {
+            self.collapse_node(id, now_ms, false);
+            // (the star key may still be waiting for a listing here: it must not open the folders below a branch that was closed)
+            self.nodes[id as usize].open_below = 0;
+        }
+        self.trim();
+        self.rebuild();
+        true
+    }
+
+    fn root_of(&self, mut id: NodeId) -> NodeId {
+        while let Some(p) = self.nodes[id as usize].parent {
+            id = p;
+        }
+        id
+    }
+
+    /// The root closest to the folder `key` (the profile folder wins over its drive).
+    fn root_for(&self, key: &str) -> Option<NodeId> {
+        self.roots.iter().copied().filter(|&r| is_under(&self.nodes[r as usize].key, key)).max_by_key(|&r| self.nodes[r as usize].key.len())
+    }
+
     /// Whether any folder (a root too) is open (the menu offers "Collapse all folders" then).
     pub fn any_open(&self) -> bool {
         (0..self.nodes.len() as NodeId).any(|id| self.live(id) && self.nodes[id as usize].expanded)
@@ -822,7 +879,22 @@ impl NavTree {
         n.hidden = it.hidden;
         n.system = it.system;
         n.own_icon = it.own_icon;
-        n.leaf = it.leaf;
+        let turned = std::mem::replace(&mut n.leaf, it.leaf) != it.leaf;
+        // It got its first folder or lost its last one while it was closed, and nothing watches a closed folder: what it was listed
+        // with is out of date, and the look inside decides about its arrow again.
+        if turned && !n.expanded && n.load == Load::Loaded {
+            self.unload(id);
+        }
+    }
+
+    /// Forgets what a closed node was listed with: it is listed again when it is opened.
+    fn unload(&mut self, id: NodeId) {
+        for c in std::mem::take(&mut self.nodes[id as usize].children) {
+            self.free_subtree(c);
+        }
+        let n = &mut self.nodes[id as usize];
+        n.load = Load::Unloaded;
+        n.rescan_after = false;
     }
 
     /// A folder's name changed its spelling: the paths of everything below it follow (the keys are lower case and stay).
@@ -851,11 +923,12 @@ impl NavTree {
     /// (open, listed), new ones appear, missing ones go with everything below them.
     fn merge(&mut self, id: NodeId, items: Vec<DirItem>) {
         let old = std::mem::take(&mut self.nodes[id as usize].children);
-        let mut by_name: HashMap<String, NodeId> = old.iter().map(|&c| (self.nodes[c as usize].name.to_lowercase(), c)).collect();
+        let parent_key = self.nodes[id as usize].key.clone();
+        let mut by_name: HashMap<String, NodeId> = old.iter().map(|&c| (name_in(&parent_key, &self.nodes[c as usize].name), c)).collect();
         let mut kids = Vec::with_capacity(items.len());
         let mut seen = HashSet::new();
         for it in &items {
-            let lk = it.name.to_lowercase();
+            let lk = name_in(&parent_key, &it.name);
             if !seen.insert(lk.clone()) {
                 continue;
             }
@@ -907,10 +980,16 @@ impl NavTree {
                 let existing = self.index.get(&ckey).and_then(|v| v.iter().copied().find(|&c| self.nodes[c as usize].parent == Some(id)));
                 match (existing, &ch.item) {
                     (Some(c), Some(it)) => {
-                        let before = (self.nodes[c as usize].name.clone(), self.nodes[c as usize].label.clone(), self.nodes[c as usize].hidden, self.nodes[c as usize].system);
+                        let name_changed = self.nodes[c as usize].name != it.name;
+                        let label_changed = self.nodes[c as usize].label != it.label;
+                        let hidden_changed = self.nodes[c as usize].hidden != it.hidden;
+                        let system_changed = self.nodes[c as usize].system != it.system;
+
+                        let arrow = self.can_expand(c);
                         self.apply_item(c, it);
-                        let n = &self.nodes[c as usize];
-                        if before != (n.name.clone(), n.label.clone(), n.hidden, n.system) {
+                        touched |= arrow != self.can_expand(c);
+
+                        if name_changed || label_changed || hidden_changed || system_changed {
                             resort = true;
                             touched = true;
                         }
@@ -992,13 +1071,8 @@ impl NavTree {
                 continue; // went with the branch of an earlier candidate
             }
             let before = self.free.len();
-            for c in std::mem::take(&mut self.nodes[id as usize].children) {
-                self.free_subtree(c);
-            }
+            self.unload(id);
             now -= self.free.len() - before;
-            let n = &mut self.nodes[id as usize];
-            n.load = Load::Unloaded;
-            n.rescan_after = false;
         }
     }
 
@@ -1041,9 +1115,9 @@ impl NavTree {
     /// folder (Home, Settings, a tag…): nothing is selected.
     ///
     /// The rule: only closed nodes ON THE WAY to the open folder are opened, and nothing is ever
-    /// closed. A node the user closed by hand less than [`COLLAPSE_GRACE_MS`] ago is left closed and the walk stops there (the
-    /// closed node then carries the mark, see [`Self::marked_row`]); after that time the next navigation opens it again. A
-    /// folder that is not in the listing (hidden by the settings, or a name that is not a folder) ends the walk the same way.
+    /// closed here (see [`Self::close_others`]). A node the user closed by hand less than [`COLLAPSE_GRACE_MS`] ago is left closed
+    /// and the walk stops there (the closed node then carries the mark, see [`Self::marked_row`]); after that time the next
+    /// navigation opens it again. A folder that is not in the listing (hidden by the settings, or a name that is not a folder) ends the walk the same way.
     ///
     /// With `open_branch` off (the follow setting is off) nothing is opened or listed and the view is not scrolled: the folder
     /// is marked only if its row is in the tree already.
@@ -1089,9 +1163,7 @@ impl NavTree {
     fn pump(&mut self, now_ms: u64) -> Vec<LoadRequest> {
         let Some(key) = self.reveal.clone() else { return Vec::new() };
         let mut reqs = Vec::new();
-        // the root closest to the target (the profile folder wins over its drive)
-        let best = self.roots.iter().copied().filter(|&r| is_under(&self.nodes[r as usize].key, &key)).max_by_key(|&r| self.nodes[r as usize].key.len());
-        let Some(mut cur) = best else {
+        let Some(mut cur) = self.root_for(&key) else {
             // roots that have not arrived yet: wait; a target outside every root: nothing to show
             if !self.roots.is_empty() {
                 self.reveal = None;
@@ -1428,6 +1500,25 @@ mod tests {
         assert_eq!(child_key(r"c:\users", "Ali"), r"c:\users\ali");
     }
 
+    /// Linux has "Work" and "work" side by side: the tree showed only the first of them.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn folders_that_differ_in_case_are_two_on_linux() {
+        let mut t = NavTree::new();
+        t.set_roots(vec![root("/", "Computer", RootKind::Fixed), root("/home/ali", "ali", RootKind::Profile)], 0);
+        for (path, names) in [("/", ["Data", "data"]), ("/home/ali", ["Work", "work"])] {
+            let id = id_of(&t, path);
+            let req = t.toggle(id, 0).remove(0);
+            t.apply_listing(&req, Ok(items(&names)), 0);
+        }
+        let shown = |t: &NavTree| labels(t).into_iter().filter(|(d, _)| *d == 1).map(|(_, n)| n).collect::<Vec<_>>();
+        assert_eq!(shown(&t).len(), 4, "{:?}", shown(&t));
+        assert_ne!(id_of(&t, "/home/ali/Work"), id_of(&t, "/home/ali/work/"));
+        // one of them deleted: the other stays
+        t.apply_changes(Path::new("/home/ali"), vec![Change { name: "work".into(), item: None }]);
+        assert!(shown(&t).contains(&"Work".to_string()) && !shown(&t).contains(&"work".to_string()), "{:?}", shown(&t));
+    }
+
     #[test]
     fn roots_come_in_the_given_order_closed() {
         let t = tree();
@@ -1506,6 +1597,38 @@ mod tests {
         let r = t.toggle(l, 0).remove(0);
         t.apply_listing(&r, Ok(items(&["new"])), 0);
         assert!(t.can_expand(l), "a folder made in it since");
+    }
+
+    #[test]
+    fn a_folder_gets_its_arrow_with_its_first_folder_and_loses_it_with_its_last() {
+        let mut t = tree();
+        let c = id_of(&t, r"C:\");
+        let r = t.toggle(c, 0).remove(0);
+        let photos = |leaf| DirItem { leaf, ..item("Photos") };
+        t.apply_listing(&r, Ok(vec![photos(true)]), 0);
+        let p = id_of(&t, r"C:\Photos");
+        assert!(t.has_closed(Path::new(r"C:\photos")) && !t.has_closed(Path::new(r"C:\")) && !t.has_closed(Path::new(r"C:\gone")));
+        let report = |t: &mut NavTree, leaf| t.apply_changes(Path::new(r"C:\"), vec![Change { name: "Photos".into(), item: Some(photos(leaf)) }]);
+        // never opened
+        assert!(!report(&mut t, true), "a file saved in it changes nothing");
+        assert!(report(&mut t, false) && t.can_expand(p), "its first folder: the arrow, and the row is drawn again");
+        assert!(report(&mut t, true) && !t.can_expand(p), "its last folder went");
+        // opened and closed while it was empty: nothing watches it then
+        let r = t.toggle(p, 0).remove(0);
+        t.apply_listing(&r, Ok(vec![]), 0);
+        t.toggle(p, 0);
+        assert!(report(&mut t, false) && t.can_expand(p));
+        // opened and closed with a folder in it, which is then removed
+        let r = t.toggle(p, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["May"])), 0);
+        t.toggle(p, 0);
+        assert!(t.can_expand(p));
+        assert!(report(&mut t, true) && !t.can_expand(p));
+        // open: its own listing decides
+        report(&mut t, false);
+        let r = t.toggle(p, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["May"])), 0);
+        assert!(!report(&mut t, true) && t.can_expand(p));
     }
 
     #[test]
@@ -1641,6 +1764,82 @@ mod tests {
         // following a folder in the same branch lists nothing new
         assert!(t.follow(Some(Path::new(r"C:\Users\ali\Documents\b")), 200, true).is_empty());
         assert_eq!(t.marked_row().map(|m| m.1), Some(true));
+    }
+
+    fn open_paths(t: &NavTree) -> Vec<String> {
+        let mut v: Vec<String> = t.nodes.iter().filter(|n| n.live && n.expanded).map(|n| n.key.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Issue 6866: the branch of the folder one leaves closes, the one of the folder one goes to opens.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn closing_the_others_leaves_the_branch_of_the_open_folder_only() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Windows\System32", 0);
+        follow_all(&mut t, r"C:\Users\ali\Documents\a", 10);
+        assert_eq!(open_paths(&t), [r"c:\", r"c:\users\ali", r"c:\users\ali\documents", r"c:\windows"]);
+        assert!(t.close_others(10));
+        assert_eq!(open_paths(&t), [r"c:\users\ali", r"c:\users\ali\documents"], "the profile folder's branch shows it: the drive's closes");
+        assert!(t.selected_id().is_some_and(|id| t.row_index(id).is_some()));
+        assert!(!t.close_others(20), "nothing left to close");
+        // back at once: not "closed by hand", so the follow rule opens the branch again
+        follow_all(&mut t, r"C:\Windows\System32", 30);
+        t.close_others(30);
+        assert_eq!(open_paths(&t), [r"c:\", r"c:\windows"]);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn closing_the_others_does_not_wait_for_the_listings_on_the_way() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Windows\System32", 0);
+        let mut todo = t.follow(Some(Path::new(r"C:\Users\ali\Documents\a")), 10, true);
+        assert!(t.close_others(10));
+        let d = disk();
+        while let Some(r) = todo.pop() {
+            todo.extend(answer(&mut t, &r, &d, 20));
+        }
+        assert_eq!(open_paths(&t), [r"c:\users\ali", r"c:\users\ali\documents"]);
+        assert!(t.selected_id().is_some());
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn closing_the_others_keeps_the_copy_that_was_clicked_and_closes_what_is_below_it() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Users\ali\Documents\a", 0);
+        let d = disk();
+        for p in [r"C:\", r"C:\Users"] {
+            for r in t.toggle(id_of(&t, p), 0) {
+                answer(&mut t, &r, &d, 0);
+            }
+        }
+        let copy = t.index[r"c:\users\ali"].iter().copied().find(|&i| t.nodes[i as usize].parent.is_some()).unwrap();
+        for r in t.toggle(copy, 0) {
+            answer(&mut t, &r, &d, 0);
+        }
+        // a click on Users under the drive: its own open state stays, the open folder in it closes, and so does the profile's branch
+        let users = id_of(&t, r"C:\Users");
+        t.select_node(users);
+        assert!(t.close_others(10));
+        assert_eq!(open_paths(&t), [r"c:\", r"c:\users"]);
+        assert!(!t.nodes[copy as usize].expanded);
+        assert_eq!(t.selected_id(), Some(users));
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn closing_the_others_leaves_the_tree_alone_without_a_folder_to_show() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Windows\System32", 0);
+        let before = open_paths(&t);
+        t.follow(None, 10, true);
+        assert!(!t.close_others(10), "Home");
+        t.follow(Some(Path::new(r"\\server\share\x")), 20, true);
+        assert!(!t.close_others(20), "a folder outside every root");
+        assert_eq!(open_paths(&t), before);
     }
 
     #[test]

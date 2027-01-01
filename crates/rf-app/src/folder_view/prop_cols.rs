@@ -227,6 +227,11 @@ impl Drop for PropState {
 }
 
 impl PropState {
+    /// Whether the values for a sort by a property are being read: the list keeps its old order until then.
+    pub(super) fn sort_running(&self) -> bool {
+        self.sort_job.is_some()
+    }
+
     /// A sort by a property is the one in force (the fixed columns show no arrow then).
     pub(super) fn sort_active(&self) -> bool {
         self.sort.is_some()
@@ -316,8 +321,7 @@ impl FolderView {
             let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
             let n2 = name.clone();
             out.push(
-                h_flex()
-                    .id(("h-prop", ix))
+                rf_ui::a11y::toggle_button(h_flex().id(("h-prop", ix)), label_of(&col.name), sorted.is_some())
                     .relative()
                     .h_full()
                     .px_2()
@@ -688,6 +692,7 @@ impl FolderView {
             Some(s) if s.name == *name => s.dir.flip(),
             _ => SortDir::Asc,
         };
+        self.reveal_after_sort = true;
         self.props.sort = Some(PropSort { name: name.clone(), dir, by_column: true });
         // (only the folders' end: the direction itself comes with the finished sort)
         let SortSpec { dirs_first, files_first, .. } = super::folders_follow(SortSpec { dir, ..self.sort }, cx.global());
@@ -705,6 +710,7 @@ impl FolderView {
         if self.loading || !self.props_local() {
             return;
         }
+        self.reveal_after_sort = true;
         self.props.sort = Some(PropSort { name, dir: self.sort.dir, by_column: false });
         self.props_start_job(Purpose::Sort, cx);
         self.remember_layout(cx);
@@ -828,6 +834,7 @@ impl FolderView {
                 // nothing was changed: the list stays as it was
                 if is_sort {
                     self.props.sort = None;
+                    self.reveal_after_sort = false;
                 } else {
                     self.props.group = None;
                 }
@@ -1070,13 +1077,18 @@ impl FolderView {
             })
             .checked(on)
         };
-        let mut items = vec![
-            fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified),
-            fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created),
-            fixed(t!("Tür"), c.kind, |c| c.kind = !c.kind),
-            fixed(t!("Boyut"), c.size, |c| c.size = !c.size),
-            fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration),
-        ];
+        // (the rows are the columns this list can show, by the names its header has: in search results the type's column is the
+        // Location, a creation date is never shown, and a duration only on a local disk; ticking those did nothing, issue 7692)
+        let search = self.is_search();
+        let mut items = vec![fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified)];
+        if !search {
+            items.push(fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created));
+        }
+        items.push(fixed(if search { t!("Konum") } else { t!("Tür") }, c.kind, |c| c.kind = !c.kind));
+        items.push(fixed(t!("Boyut"), c.size, |c| c.size = !c.size));
+        if self.props_local() {
+            items.push(fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration));
+        }
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {
             items.push(Item::Separator);

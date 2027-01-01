@@ -235,12 +235,19 @@ pub fn app_name(aumid: &str) -> String {
     let tail = if lower.ends_with(".exe") { &tail[..tail.len() - 4] } else { tail };
     // a family name with no app id ("Name_hash"): drop the hash
     let tail = if s.contains('!') { tail } else { tail.split('_').next().unwrap_or(tail) };
+    // a Chromium browser installed for one user adds a hash of the user's account ("Vivaldi.ODQUBGWLU5WZHLISXDL6WY7HUM"): drop it
+    let tail = tail.rsplit_once('.').filter(|(name, hash)| !name.is_empty() && is_user_hash(hash)).map_or(tail, |(name, _)| name);
     let name = tail.rsplit('.').find(|p| !p.is_empty()).unwrap_or(tail);
     let mut chars = name.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
+}
+
+/// Whether `s` is the hash a Chromium browser installed for one user adds to its id: 26 characters of base32, digits among them.
+fn is_user_hash(s: &str) -> bool {
+    s.len() == 26 && s.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7')) && s.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// Whether a session's id is a number that says nothing: desktop Firefox and the browsers made from it name theirs after a hash of
@@ -314,6 +321,7 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
             callback(&MediaSnapshot::default());
             return;
         };
+        note_start(&mgr);
         let poke = || {
             let tx = wake.clone();
             move || {
@@ -440,7 +448,19 @@ pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option
 }
 
 fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
-    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()
+    // Windows 10 as the shell shows no player at all and nothing said why: the error goes to the log.
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| log::warn!("media: Windows' media sessions cannot be asked: {e}"))
+        .ok()
+}
+
+/// Said once when following starts: how many players Windows names.
+fn note_start(mgr: &GlobalSystemMediaTransportControlsSessionManager) {
+    match mgr.GetSessions().and_then(|s| s.Size()) {
+        Ok(n) => log::info!("media: following starts with {n} session(s)"),
+        Err(e) => log::warn!("media: the list of media sessions cannot be read: {e}"),
+    }
 }
 
 /// Whether a window of the program at `exe` is the player of a session called `aumid`: programs that are no packaged apps name
@@ -734,6 +754,14 @@ mod tests {
         assert_eq!(app_name(""), "");
         // a family name with no app id: no hash
         assert_eq!(app_name("Microsoft.WindowsMediaPlayer_8wekyb3d8bbwe"), "WindowsMediaPlayer");
+    }
+
+    #[test]
+    fn a_chromium_browsers_user_hash_is_left_out_of_its_name() {
+        assert_eq!(app_name("Vivaldi.ODQUBGWLU5WZHLISXDL6WY7HUM"), "Vivaldi");
+        // 26 letters without a digit are a name, and so is a shorter part after a dot
+        assert_eq!(app_name("Example.ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(app_name("Microsoft.ZuneMusic"), "ZuneMusic");
     }
 
     #[test]

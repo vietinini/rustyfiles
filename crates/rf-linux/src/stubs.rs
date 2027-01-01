@@ -11,6 +11,7 @@ pub mod app_icon {
     use std::path::PathBuf;
     pub fn candidates() -> Vec<PathBuf> { Vec::new() }
     pub fn apply(_wanted: Option<&str>) -> usize { 0 }
+    pub fn points_at_us(_target: &str) -> bool { false }
     pub fn apply_to_windows(_wanted: Option<&str>) -> usize { 0 }
 }
 
@@ -38,6 +39,7 @@ pub mod bench {
         ExplorerPlusPlus,
         DoubleCommander,
         Sigma,
+        WinRust,
     }
     impl AppKind {
         pub fn name(self) -> &'static str {
@@ -50,6 +52,7 @@ pub mod bench {
                 AppKind::ExplorerPlusPlus => "Explorer++",
                 AppKind::DoubleCommander => "Double Commander",
                 AppKind::Sigma => "Sigma",
+                AppKind::WinRust => "WinRust",
             }
         }
         pub fn titles_its_folder(self) -> bool { true }
@@ -210,6 +213,9 @@ pub mod ctxmenu {
         pub deferred: Option<u8>,
     }
 
+    pub const MENU_NEW_FOLDER: u32 = 5;
+    pub const MENU_NEW_TEXT: u32 = 6;
+
     #[derive(Clone)]
     pub struct ExtraItem {
         pub id: u32,
@@ -233,6 +239,7 @@ pub mod ctxmenu {
         Items(Vec<PathBuf>),
         One(PathBuf),
         Background(PathBuf),
+        Desktop(PathBuf),
     }
 
     pub fn parse_label(s: &str) -> (String, Option<String>, Option<char>) {
@@ -257,13 +264,14 @@ pub mod ctxmenu {
     pub fn invoke_verb(_owner: isize, _target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
         Ok(())
     }
-    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub type HiddenLabelFilter = dyn Fn(&str) -> bool + Send;
+    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
     pub fn show_simple(_owner: isize, _pt: (i32, i32), _extras: &[ExtraItem]) -> Option<u32> {
@@ -298,9 +306,16 @@ pub mod default_fm {
 
     fn installed_entry() -> bool {
         let mut roots = vec![dirs::data_dir().unwrap_or_default()];
-        let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         roots.extend(sys.split(':').map(PathBuf::from));
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
+    }
+
+    /// `exe` as the program of an `Exec` key: in quotes only when the path has a character the Desktop Entry Specification reserves.
+    /// `xdg-mime` takes the quotes for a part of the name (xdg-utils issue 151), finds no such program and answers with another file
+    /// manager, so the switch in Settings went back to off. A path with a space still meets that: without quotes nothing could start it.
+    fn exec_program(exe: &str) -> String {
+        if exe.contains(|c: char| c.is_whitespace() || "\"'\\><~|&;$*?#()`".contains(c)) { format!("\"{exe}\"") } else { exe.to_string() }
     }
 
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
@@ -308,8 +323,9 @@ pub mod default_fm {
     /// took this one, so a pinned rustyfiles got a second icon in the dock. Alone, this entry is found by its file name, which is the
     /// window's app id.
     pub fn entry_text(exe: &str) -> String {
+        let program = exec_program(exe);
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
+            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec={program} %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
         )
     }
 
@@ -362,19 +378,29 @@ pub mod default_fm {
         }
         Ok(())
     }
-    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]). Only that line goes.
+    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]) or has its program in
+    /// quotes it does not need (see [`exec_program`]). Only those change.
     pub fn heal(_exe: &str, _classes: &str) -> bool {
-        dirs::data_dir().is_some_and(|d| drop_window_class(&d.join("applications").join(DESKTOP_ID)))
+        let Some(entry) = dirs::data_dir().map(|d| d.join("applications").join(DESKTOP_ID)) else { return false };
+        drop_window_class(&entry) | drop_exec_quotes(&entry)
     }
     pub(crate) fn drop_window_class(entry: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(entry) else { return false };
         text.contains(WINDOW_CLASS_LINE) && std::fs::write(entry, text.replace(WINDOW_CLASS_LINE, "")).is_ok()
     }
+    pub(crate) fn drop_exec_quotes(entry: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(entry) else { return false };
+        let Some(exe) = text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.strip_suffix("\" %U")) else { return false };
+        let new = text.replace(&format!("Exec=\"{exe}\" %U"), &format!("Exec={} %U", exec_program(exe)));
+        new != text && std::fs::write(entry, new).is_ok()
+    }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
+    pub fn set_menu_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
+    pub fn other_copy(_exe: &str, _classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
     pub fn is_shell_place(_arg: &str) -> bool { false }
     pub fn open_place_in_explorer(_arg: &str) -> bool { false }
@@ -393,6 +419,7 @@ pub mod desktop {
         use std::path::Path;
         pub fn show_back_now() -> bool { false }
         pub fn recover(_record: &Path) {}
+        pub fn opacity() -> f32 { 1.0 }
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -444,7 +471,7 @@ pub mod dnd {
     pub fn drag_asked() {}
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
-    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>, _copy_only: bool) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn mark_copy_only(_items: &[PathBuf], _for_how_long: std::time::Duration) {}
     pub fn drag_out_deferred(
@@ -514,11 +541,15 @@ pub mod dock {
             pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
                 Self { left: x, top: y, right: x + w, bottom: y + h }
             }
+            pub fn width(&self) -> i32 { self.right - self.left }
+            pub fn height(&self) -> i32 { self.bottom - self.top }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_panel_radius(_r: f32) {}
+        pub fn set_field_radius(_r: u8) {}
         pub fn set_edge_gap(_g: f32) {}
         pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
@@ -581,6 +612,8 @@ pub mod dock {
         pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
+        pub fn can_run_as_admin(_aumid: &str) -> bool { true }
+        pub fn can_run_as_admin_known(_aumid: &str) -> Option<bool> { None }
         pub fn launch_file_as_admin(_path: &Path) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
@@ -728,6 +761,7 @@ pub mod glass {
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_opening(_hwnd: isize, _on: bool) {}
+    pub fn warm() {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
@@ -738,6 +772,7 @@ pub mod glass {
 }
 
 pub mod hotkey {
+    pub const DOUBLE_CTRL: &str = "ctrl ctrl";
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HotkeyError {
         Invalid,
@@ -810,9 +845,8 @@ pub mod jumplists {}
 
 pub mod keys {
     pub fn shift_down() -> bool { false }
-    pub fn ctrl_down() -> bool { false }
-    pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
+    pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
     pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
@@ -844,6 +878,7 @@ pub mod localized {
 
 pub mod menu_theme {
     pub fn set_wanted(_dark: Option<bool>) {}
+    pub fn follow(_hwnd: isize) {}
 }
 
 pub mod mft {}
@@ -921,6 +956,9 @@ pub mod network {
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
+    pub fn map_share_dialog(_owner: isize, _share: &str) {}
+    /// Windows' `\\server\share`: a path here is never one.
+    pub fn share_root(_p: &Path) -> Option<String> { None }
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -942,6 +980,7 @@ pub mod overlays {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
+    pub fn is_shortcut_arrow(_index: i32) -> bool { false }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 
@@ -989,8 +1028,8 @@ pub mod preview_host {
         pub position: f64,
         pub duration: f64,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MediaEvent { Playing(bool), DoubleClick }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MediaEvent { Playing(bool), DoubleClick, Failed(std::path::PathBuf) }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HandlerLookup {
         Found(u32),
@@ -999,6 +1038,7 @@ pub mod preview_host {
         Unregistered { ext: String, clsid: String },
     }
     pub fn handler_for(_path: &Path) -> Option<u32> { None }
+    pub fn from_the_internet(_path: &Path) -> bool { false }
     pub fn lookup_handler(_path: &Path) -> HandlerLookup { HandlerLookup::None }
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
@@ -1007,6 +1047,7 @@ pub mod preview_host {
     pub fn reposition(_rect: [i32; 4]) {}
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
+    pub fn keep_off(_paths: &[std::path::PathBuf]) {}
     pub fn detach_for_hide() {}
     pub fn hide_for_owner(_hwnd: isize) {}
     pub fn detach_from(_hwnd: isize) {}
@@ -1144,6 +1185,22 @@ pub mod security {
         }
     }
 
+    /// Whether any execute bit is set (issue 4512).
+    pub fn is_executable(mode: u32) -> bool {
+        mode & 0o111 != 0
+    }
+
+    /// The mode to write for the executable checkbox. Turning it on adds execute for the owner and for everyone who can
+    /// already read the file, so a private 0600 script stays private (0700) and no other bit changes; off takes the
+    /// execute bits off the rest.
+    pub fn executable_mode(current: u32, on: bool) -> u32 {
+        if on {
+            current | ((current & 0o444) >> 2) | 0o100
+        } else {
+            current & !0o111
+        }
+    }
+
     pub fn read(path: &Path) -> anyhow::Result<Security> {
         let m = std::fs::metadata(path)?;
         let uid = m.uid();
@@ -1168,6 +1225,33 @@ pub mod security {
     }
 
     pub fn ticks(_mask: u32, _is_dir: bool) -> Vec<Right> { Vec::new() }
+
+    #[cfg(test)]
+    mod executable_tests {
+        use super::*;
+
+        #[test]
+        fn executable_mode_adds_and_clears_only_the_execute_bits() {
+            assert!(!is_executable(0o644));
+            assert!(is_executable(0o755));
+            assert_eq!(executable_mode(0o644, true), 0o755);
+            assert_eq!(executable_mode(0o600, true), 0o700);
+            assert_eq!(executable_mode(0o666, true), 0o777);
+            assert_eq!(executable_mode(0o640, true), 0o750);
+            assert_eq!(executable_mode(0o200, true), 0o300);
+            assert_eq!(executable_mode(0o4644, true), 0o4755);
+            assert_eq!(executable_mode(0o775, false), 0o664);
+            let p = std::env::temp_dir().join(format!("rf-exec-mode-{}", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, b"x").unwrap();
+            set_mode(&p, executable_mode(read(&p).unwrap().mode, true)).unwrap();
+            assert_eq!(read(&p).unwrap().mode & 0o777, 0o755);
+            assert_eq!(format_mode(read(&p).unwrap().mode), "rwxr-xr-x (0755)");
+            set_mode(&p, executable_mode(read(&p).unwrap().mode, false)).unwrap();
+            assert_eq!(read(&p).unwrap().mode & 0o777, 0o644);
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
 }
 
 pub mod sendto {
@@ -1290,6 +1374,7 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
+    pub fn is_folder(_s: &str) -> bool { false }
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
@@ -1318,6 +1403,7 @@ pub mod shellhost {
     pub mod mode {
         use super::ShellMode;
         pub fn detect() -> ShellMode { ShellMode::Explorer }
+        pub fn end_last() -> bool { true }
     }
     pub mod ready {
         pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";
@@ -1358,6 +1444,7 @@ pub mod shortcut {
     pub fn save(_path: &Path, _d: &Details) -> anyhow::Result<()> { Ok(()) }
     pub fn hotkey_text(_hotkey: u16) -> String { String::new() }
     pub fn is_access_denied(_err: &anyhow::Error) -> bool { false }
+    pub fn create_asking(_refused: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Option<anyhow::Error>) { (Vec::new(), None) }
 }
 
 pub mod signature {
@@ -1417,7 +1504,7 @@ pub mod switcher {
     pub mod source {
         use std::path::PathBuf;
         pub fn exe_of(_pid: u32) -> Option<PathBuf> { None }
-        pub fn is_on_current_virtual_desktop(_h: isize) -> bool { true }
+        pub fn launch_may_use(_h: isize) -> bool { true }
     }
 }
 
@@ -1452,11 +1539,7 @@ pub mod taskbar_autohide {
 }
 pub mod taskbar_hide {}
 
-pub mod taskbar_progress {
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum State { None, Busy, Normal(f32), Paused(f32), Error(f32) }
-    pub fn set(_hwnd: isize, _state: State) {}
-}
+pub use crate::dbus::taskbar_progress;
 
 pub mod tasklist {}
 pub mod toasts {}
@@ -1664,8 +1747,8 @@ pub mod convert {
             let bytes = rf_convert::encode_animation(&frames, format, options)?;
             return Ok(rf_convert::write_new(dir, &name, &bytes)?);
         }
-        let decoded = image::ImageReader::open(source)?.with_guessed_format()?.decode()?;
-        let rgba = decoded.to_rgba8();
+        // (upright: the note that says how the camera was held is not kept, or says "not turned", see `prepare_exif`)
+        let rgba = crate::thumbnails::open_oriented(source)?;
         let bytes = rf_convert::encode_picture_with(
             Picture { width: rgba.width(), height: rgba.height(), rgba: rgba.as_raw() },
             format,
@@ -1767,6 +1850,26 @@ pub mod convert {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        /// A phone keeps a photo as its sensor saw it, with a note how it was held.
+        #[test]
+        fn a_photo_taken_upright_is_not_converted_to_one_on_its_side() {
+            use image::ImageEncoder as _;
+            let d = scratch("turned");
+            let src = d.join("phone.jpg");
+            // (orientation 6: the red left half of the sensor's picture is the top of the photo)
+            let stored = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb(if x < 20 { [255, 0, 0] } else { [0, 0, 255] }));
+            let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(std::fs::File::create(&src).unwrap(), 95);
+            jpeg.set_exif_metadata(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec()).unwrap();
+            jpeg.write_image(&stored, 40, 20, image::ExtendedColorType::Rgb8).unwrap();
+            for format in [PictureFormat::Png, PictureFormat::Jpeg, PictureFormat::Bmp] {
+                let out = picture(&src, format, &PictureOptions::default()).unwrap();
+                let made = crate::thumbnails::open_oriented(&out).unwrap();
+                assert_eq!(made.dimensions(), (20, 40), "{}", out.display());
+                assert!(made.get_pixel(10, 5)[0] > 200 && made.get_pixel(10, 35)[2] > 200, "red above, blue below: {}", out.display());
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn the_asked_longest_side_is_kept() {
             let d = scratch("side");
@@ -1845,7 +1948,6 @@ pub mod convert_video {
     pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
 }
 
 pub mod thumb_disk {
@@ -1882,6 +1984,7 @@ pub mod cursor_blur {
     pub const ARG: &str = "--cursor-blur";
     pub const MIN_LENGTH: u8 = 10;
     pub const MAX_LENGTH: u8 = 150;
+    pub const SHAKE_SIZE: u8 = 35;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Params {
@@ -1892,6 +1995,7 @@ pub mod cursor_blur {
         pub hide_speed: u8,
         pub blur: bool,
         pub shake: bool,
+        pub shake_size: u8,
     }
 
     impl Default for Params {
@@ -1904,6 +2008,7 @@ pub mod cursor_blur {
                 hide_speed: 30,
                 blur: true,
                 shake: false,
+                shake_size: SHAKE_SIZE,
             }
         }
     }
@@ -1941,8 +2046,11 @@ pub mod remote {
         if is_sftp(dir_url) { sftp::upload_tree_as(local, dir_url, name) } else { Err(unsupported()) }
     }
     // (as rf-win's remote.rs: an SFTP server tells names apart by case, an FTP server does not)
+    pub fn name_key(dir_url: &str, name: &str) -> String {
+        if is_sftp(dir_url) { name.to_owned() } else { name.to_lowercase() }
+    }
     pub fn same_name(dir_url: &str, a: &str, b: &str) -> bool {
-        if is_sftp(dir_url) { a == b } else { a.to_lowercase() == b.to_lowercase() }
+        name_key(dir_url, a) == name_key(dir_url, b)
     }
     pub fn kept_name(name: &str, is_dir: bool, taken: &dyn Fn(&str) -> bool) -> String {
         let (stem, ext) = match name.rfind('.') {

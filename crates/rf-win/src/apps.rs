@@ -67,6 +67,23 @@ fn start_menu_shortcuts(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The files of the Start menu's shortcuts, the user's and everybody's. Reads folders.
+pub(crate) fn start_menu_links() -> Vec<PathBuf> {
+    start_menu_shortcuts(&crate::apps_direct::start_menu_roots()).into_iter().map(|s| s.1).collect()
+}
+
+/// Creation dates of shortcuts, not install dates. An update can also add a shortcut.
+/// Only return names: the caller matches them to live AppsFolder entries before offering a launch.
+pub fn recent_shortcuts() -> Vec<(u64, String)> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now();
+    start_menu_shortcuts(&crate::apps_direct::start_menu_roots()).into_iter().filter_map(|(name, path)| {
+        let created = path.metadata().ok()?.created().ok()?;
+        if now.duration_since(created).ok()?.as_secs() >= 30 * 86_400 { return None; }
+        Some((created.duration_since(UNIX_EPOCH).ok()?.as_secs(), name))
+    }).collect()
+}
+
 /// The shortcuts that "All apps" does not list, by name. Pure.
 fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
     let names: std::collections::HashSet<String> = apps.iter().map(|a| a.name.trim().to_lowercase()).collect();
@@ -78,7 +95,43 @@ fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, P
         .collect()
 }
 
+/// [`not_listed`], with each shortcut called what `shown` says Windows calls it (its file name where it says nothing). Pure.
+///
+/// WHY (issue 8185): Windows keeps many system shortcuts under English file names and shows them in the display language (the
+/// folder's desktop.ini names them). Listed by file name, they stood in "All apps" in English beside a Russian Windows.
+/// The file name is compared first, so only the few shortcuts left over are asked about.
+fn not_listed_by_shown_name(apps: &[App], shortcuts: Vec<(String, PathBuf)>, shown: impl Fn(&Path) -> Option<String>) -> Vec<(String, PathBuf)> {
+    let left = not_listed(apps, shortcuts).into_iter().map(|(stem, link)| (shown(&link).unwrap_or(stem), link)).collect();
+    not_listed(apps, left)
+}
+
+/// The name Windows shows for a file: a shortcut without its `.lnk`, in the display language where its folder gives one.
+fn shown_name(file: &Path) -> Option<String> {
+    let w = wide(file);
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    display(&item, SIGDN_NORMALDISPLAY)
+}
+
 type TargetArgs = (Option<PathBuf>, Option<String>);
+
+/// Whether the program an entry points at has been uninstalled: a `.exe` on a lettered drive that is there, while the file is
+/// not. Anything else is kept: no target (packaged apps, advertised installer shortcuts, whose target is under
+/// `Windows\Installer`), a path with variables, a network share, a drive that is unplugged, a folder that may not be looked into.
+///
+/// WHY (issue 7546): with rustyfiles as the shell the AppsFolder kept an uninstalled program for minutes, as a blank white entry
+/// in Start that did nothing when clicked.
+fn program_is_gone(target: Option<&Path>) -> bool {
+    let Some(t) = target else { return false };
+    if !t.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || t.components().any(|c| c.as_os_str().eq_ignore_ascii_case("Installer")) {
+        return false;
+    }
+    let Some(std::path::Component::Prefix(drive)) = t.components().next() else { return false };
+    let std::path::Prefix::Disk(letter) = drive.kind() else { return false };
+    if !t.is_absolute() || !Path::new(&format!("{}:\\", letter as char)).try_exists().unwrap_or(false) {
+        return false;
+    }
+    matches!(t.try_exists(), Ok(false))
+}
 
 /// Start menu shortcuts that "All apps" does not list yet, as entries of their own (their id is the shortcut file).
 /// Also returns each shortcut's already-resolved `(target, args)` so deduplication does not re-open the `.lnk` file.
@@ -87,11 +140,11 @@ type TargetArgs = (Option<PathBuf>, Option<String>);
 /// HyperTask's entries made at 02:27 were still missing from it minutes later (2026-12-16), so a program installed in shell mode
 /// was never found by Start's search. A shortcut to a document or web page is left out, as in [`list`].
 fn unlisted_shortcuts(apps: &[App], known: &mut HashMap<String, TargetArgs>) -> Vec<App> {
-    not_listed(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()))
+    not_listed_by_shown_name(apps, start_menu_shortcuts(&crate::apps_direct::start_menu_roots()), shown_name)
         .into_iter()
         .filter_map(|(name, link)| {
             let info = crate::shortcut::resolve(&link).ok()?;
-            if is_document(&info.target.to_string_lossy()) || only_uninstalls(&name, Some(&info.target)) {
+            if is_document(&info.target.to_string_lossy()) || only_uninstalls(&name, Some(&info.target)) || program_is_gone(Some(&info.target)) {
                 return None;
             }
             let id = link.to_string_lossy().into_owned();
@@ -405,7 +458,11 @@ fn icon_preference(app: &App, target: Option<&Path>, args: Option<&str>) -> (boo
             crate::apps_direct::same_target(&info.target, target) && info.args.trim().eq_ignore_ascii_case(args.trim())
         })
     });
-    let icon_file = link.and_then(|path| crate::shortcut::resolve(&path).ok()).is_some_and(|info| !info.icon.is_empty() && Path::new(&info.icon).is_file());
+    let icon_file = link.and_then(|path| crate::shortcut::resolve(&path).ok()).is_some_and(|info| {
+        // (one on another computer is not looked for: `folder_custom::icon_on_another_computer`)
+        let icon = Path::new(&info.icon);
+        !info.icon.is_empty() && !crate::folder_custom::icon_on_another_computer(icon, None) && icon.is_file()
+    });
     (icon_file, packaged, target.is_file())
 }
 
@@ -426,7 +483,7 @@ pub fn list() -> anyhow::Result<Vec<App>> {
             if !is_document(&id) && !is_uninstaller(&name) && !name.trim().is_empty() {
                 if !id.contains('!') {
                     let target_args = item_target_and_arguments(item);
-                    if only_uninstalls(&name, target_args.0.as_deref()) {
+                    if only_uninstalls(&name, target_args.0.as_deref()) || program_is_gone(target_args.0.as_deref()) {
                         continue;
                     }
                     known.insert(id.clone(), target_args);
@@ -528,7 +585,7 @@ pub fn direct_way_of(app: &App) -> Direct {
     let parsing = app.parsing();
     let target = crate::dock::startapps::target_of(&parsing);
     let args = crate::apps_direct::arguments_of(&parsing);
-    let shortcut = target.as_deref().and_then(|t| crate::apps_direct::find_shortcut(&app.name, t));
+    let shortcut = target.as_deref().and_then(|t| crate::apps_direct::find_shortcut(&app.name, t, args.as_deref().unwrap_or_default()));
     direct_way(&app.id, target, args, shortcut)
 }
 
@@ -550,6 +607,23 @@ fn launch_directly(app: &App) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shortcut_is_listed_by_the_name_windows_shows() {
+        let apps = [super::App { name: "Таблица символов".into(), id: "charmap".into() }];
+        let links = vec![
+            ("Character Map".to_string(), std::path::PathBuf::from(r"C:\s\Character Map.lnk")),
+            ("Steps Recorder".to_string(), std::path::PathBuf::from(r"C:\s\Steps Recorder.lnk")),
+            ("Tool".to_string(), std::path::PathBuf::from(r"C:\s\Tool.lnk")),
+        ];
+        let got = super::not_listed_by_shown_name(&apps, links, |p| match p.file_stem()?.to_str()? {
+            "Character Map" => Some("Таблица символов".into()),
+            "Steps Recorder" => Some("Средство записи действий".into()),
+            _ => None,
+        });
+        let names: Vec<_> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Средство записи действий", "Tool"]);
+    }
+
     #[test]
     fn a_store_app_is_activated_first_only_without_explorer() {
         let notepad = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
@@ -687,6 +761,17 @@ mod tests {
         assert!(is_run_dialog_app("  microsoft.windows.shell.rundialog "));
         assert!(!is_run_dialog_app("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
         assert!(!is_run_dialog_app(""));
+    }
+
+    #[test]
+    fn a_program_whose_file_is_gone_is_not_listed_and_an_unsure_one_is() {
+        let here = std::env::current_exe().unwrap();
+        assert!(!program_is_gone(Some(&here)));
+        assert!(program_is_gone(Some(&here.with_file_name("no-such-program-7546.exe"))));
+        for kept in [r"%windir%\nothing.exe", r"\\server\share\nothing.exe", r"C:\Windows\Installer\{x}\nothing.exe", r"C:\nothing\readme.txt"] {
+            assert!(!program_is_gone(Some(Path::new(kept))), "{kept}");
+        }
+        assert!(!program_is_gone(None));
     }
 
     #[test]

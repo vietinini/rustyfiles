@@ -166,6 +166,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     match rf_ui::root::open(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
             let mut v = PropsView::new(paths, images, window, cx);
             v.locked = locked;
@@ -465,7 +466,11 @@ pub struct PropsView {
     signatures: Option<rf_win::signature::Signatures>,
     sig_sel: usize,
     security: Option<Result<rf_win::security::Security, String>>,
+    #[cfg(not(target_os = "linux"))]
     sec_sel: usize,
+    /// Linux: the Security tab's executable checkbox, as shown now and as loaded (issue 4512).
+    executable: Option<bool>,
+    executable_loaded: Option<bool>,
     link: Option<rf_win::shortcut::Details>,
     link_loaded: Option<rf_win::shortcut::Details>,
     link_inputs: Option<LinkInputs>,
@@ -514,6 +519,23 @@ impl Drop for PropsView {
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+/// Whether another item has the name `to` that `from` is to get. `from` itself, where only the case of letters changes, is not one:
+/// the disk says so, as `Ö` and `ö` are one name to Windows, while `A` and `a` are two on most Linux disks.
+fn name_taken(from: &Path, to: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    std::fs::symlink_metadata(to).is_ok() && real(to) != real(from)
+}
+
+/// Gives `from` the name `to` in the same folder; an item that has the name is never replaced.
+fn rename_item(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let done = rf_win::fileops::rename_no_replace(from, to);
+    // (its rename also changes only the case on a FAT disk, where the plain call finds the item itself in the way)
+    #[cfg(not(windows))]
+    let done = rf_win::fileops::rename(from, &file_name(to)).map(drop);
+    done.map_err(|e| if name_taken(from, to) { t!("Bu adla bir öğe zaten var").to_string() } else { e.to_string() })
 }
 
 fn ext_of(p: &Path) -> String {
@@ -598,7 +620,10 @@ impl PropsView {
             signatures: None,
             sig_sel: 0,
             security: None,
+            #[cfg(not(target_os = "linux"))]
             sec_sel: 0,
+            executable: None,
+            executable_loaded: None,
             link: None,
             link_loaded: None,
             link_inputs: None,
@@ -686,7 +711,8 @@ impl PropsView {
                         v.label_loaded = d.label.clone();
                         // A placeholder, as an empty box is all but invisible on the card.
                         let label = d.label.clone();
-                        v.label_input = Some(cx.new(|cx| {
+                        // (on Linux the label is only shown: nothing writes it there yet)
+                        v.label_input = (!cfg!(target_os = "linux")).then(|| cx.new(|cx| {
                             let mut i = InputState::new(window, cx).placeholder(t!("Etiket yok"));
                             i.set_value(label, window, cx);
                             i
@@ -862,6 +888,12 @@ impl PropsView {
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {
+                #[cfg(target_os = "linux")]
+                if let Ok(s) = &r {
+                    let exec = rf_win::security::is_executable(s.mode);
+                    v.executable = Some(exec);
+                    v.executable_loaded = Some(exec);
+                }
                 v.security = Some(r);
                 cx.notify();
             });
@@ -948,6 +980,7 @@ impl PropsView {
             || self.folder_tags_now(cx).is_some()
             || self.desc_now(cx) != self.desc_loaded
             || self.label_now(cx).is_some()
+            || self.executable != self.executable_loaded
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -1015,6 +1048,12 @@ impl PropsView {
             _ => None,
         };
         let label = self.label_now(cx);
+        // Linux: the Security tab's executable checkbox (issue 4512).
+        #[cfg(target_os = "linux")]
+        let new_mode = match (self.executable, self.executable_loaded, &self.security) {
+            (Some(on), Some(was), Some(Ok(s))) if on != was => Some(rf_win::security::executable_mode(s.mode, on)),
+            _ => None,
+        };
         // a mapped network drive's share: its name is changed as Explorer's Rename does, not on the server (issue 729)
         let network_share =
             self.drive.as_ref().filter(|d| d.kind == rf_win::drives::DriveKind::Network).and_then(|d| rf_win::drives::share_of(d.letter));
@@ -1027,8 +1066,7 @@ impl PropsView {
             // Avoid saving the URL when the requested rename already conflicts.
             if web_shortcut.is_some() {
                 if let Some(n) = &new_name {
-                    let to = paths[0].with_file_name(n);
-                    if to.exists() && !n.eq_ignore_ascii_case(&file_name(&paths[0])) {
+                    if name_taken(&paths[0], &paths[0].with_file_name(n)) {
                         return Err(t!("Bu adla bir öğe zaten var").to_string());
                     }
                 }
@@ -1064,6 +1102,12 @@ impl PropsView {
                         r.map_err(|e| named(it, &e))?;
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mode) = new_mode
+                && let Some(p) = paths.first()
+            {
+                rf_win::security::set_mode(p, mode).map_err(|e| named(p, &e))?;
             }
             let mut saved_web = None;
             if let Some((shortcut, url, web_icon)) = &web_shortcut {
@@ -1112,10 +1156,7 @@ impl PropsView {
             if let Some(n) = new_name {
                 let from = paths[0].clone();
                 let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("Bu adla bir öğe zaten var").to_string());
-                }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+                rename_item(&from, &to)?;
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
@@ -1127,12 +1168,20 @@ impl PropsView {
                 v.busy = false;
                 match r {
                     Ok((paths, renamed, saved_web, tags_changed)) => {
+                        #[cfg(target_os = "linux")]
+                        if let (Some(on), Some(was), Some(Ok(s))) = (v.executable, v.executable_loaded, &mut v.security)
+                            && on != was
+                        {
+                            s.mode = rf_win::security::executable_mode(s.mode, on);
+                        }
                         if let Some(shortcut) = saved_web {
                             v.web_icon = shortcut.icon.clone();
                             v.web_icon_loaded = shortcut.icon.clone();
                             v.web_shortcut = Some(Ok(shortcut));
                         }
                         if let Some((from, to)) = renamed {
+                            crate::tags::renamed(cx, &[(from.clone(), to.clone())]);
+                            crate::places::pins_follow(cx, &from, Some(&to));
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
                         }
                         items_changed(window.window_handle(), &paths);
@@ -1149,6 +1198,7 @@ impl PropsView {
                         v.link_loaded = v.link_now(cx);
                         v.link = v.link_loaded.clone();
                         v.compat_loaded = v.compat.clone();
+                        v.executable_loaded = v.executable;
                         v.folder_icon_loaded = v.folder_icon.clone();
                         if let Some(raw) = v.folder_tags_now(cx) {
                             v.folder_tags_loaded = raw;
@@ -1482,8 +1532,7 @@ impl PropsView {
         ];
         let open = self.advanced_open;
         rows.push(
-            h_flex()
-                .id("adv")
+            rf_ui::a11y::toggle_button(h_flex().id("adv"), t!("Gelişmiş öznitelikler"), open)
                 .gap_1p5()
                 .py(px(6.))
                 .items_center()
@@ -1560,7 +1609,15 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(if cloud_mount {
+        out.push(if d.no_media {
+            card(
+                p,
+                vec![
+                    row(p, t!("Durum"), if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") }.to_string()),
+                    row(p, t!("Kapasite"), if d.total > 0 { bytes(d.total) } else { "—".into() }),
+                ],
+            )
+        } else if cloud_mount {
             card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()])
         } else { card(
             p,
@@ -1587,7 +1644,7 @@ impl PropsView {
                     .into_any_element(),
             ],
         ) });
-        if !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        if !d.no_media && !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))
@@ -1864,6 +1921,33 @@ impl PropsView {
         out
     }
 
+    /// Linux's permissions: owner, group, the mode, and a checkbox for the executable bit (issue 4512).
+    #[cfg(target_os = "linux")]
+    fn render_security(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = match &self.security {
+            None => return vec![note(p, t!("Yükleniyor…"))],
+            Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
+            Some(Ok(s)) => s,
+        };
+        let mut out = posix_security(p, &self.paths[0], s);
+        if !self.is_dir() {
+            let on = self.executable.unwrap_or_else(|| rf_win::security::is_executable(s.mode));
+            out.push(card(
+                p,
+                vec![
+                    check_row(p, "sec-exec", t!("Çalıştırılabilir"), Some(on), cx.listener(move |v, _, _, cx| {
+                        v.executable = Some(!on);
+                        cx.notify();
+                    })),
+                    note(p, t!("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.")),
+                ],
+            ));
+        }
+        out
+    }
+
+    /// Who may do what in the Windows ACL, and the owner.
+    #[cfg(not(target_os = "linux"))]
     fn render_security(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use rf_win::security::{RIGHTS, Right};
         let s = match &self.security {
@@ -1871,10 +1955,6 @@ impl PropsView {
             Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
             Some(Ok(s)) => s,
         };
-        // (Linux files have no permission list to tick through: their security is who owns them and the nine permission bits)
-        if cfg!(target_os = "linux") {
-            return posix_security(p, &self.paths[0], s);
-        }
         let is_dir = self.is_dir();
         let mut out = vec![card(
             p,
@@ -1894,8 +1974,7 @@ impl PropsView {
             let on = k == sel;
             let group = e.sid.starts_with("S-1-5-32-") || e.sid == "S-1-1-0" || e.sid == "S-1-5-11" || e.sid.starts_with("S-1-15-");
             list.push(
-                h_flex()
-                    .id(("ace", k))
+                rf_ui::a11y::option(h_flex().id(("ace", k)), e.name.clone(), on)
                     .gap_2()
                     .px_2()
                     .py(px(5.))
@@ -2101,8 +2180,7 @@ impl PropsView {
         for (k, g) in s.list.iter().enumerate() {
             let on = k == sel;
             list.push(
-                h_flex()
-                    .id(("sig", k))
+                rf_ui::a11y::option(h_flex().id(("sig", k)), g.signer.clone(), on)
                     .px_1()
                     .py(px(5.))
                     .rounded(px(4.))
@@ -2350,11 +2428,6 @@ fn posix_security(p: &Palette, path: &std::path::Path, s: &rf_win::security::Sec
     )]
 }
 
-#[cfg(not(target_os = "linux"))]
-fn posix_security(_p: &Palette, _path: &std::path::Path, _s: &rf_win::security::Security) -> Vec<AnyElement> {
-    Vec::new()
-}
-
 fn row(p: &Palette, k: &'static str, v: String) -> AnyElement {
     let group = SharedString::from(format!("prop-row-{k}-{v}"));
     h_flex()
@@ -2382,8 +2455,7 @@ fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
         .child(div().flex_1().min_w_0().child(v))
         .when(!copy.trim().is_empty(), |d| {
             d.child(
-                div()
-                    .id(id)
+                rf_ui::a11y::button(div().id(id), t!("Kopyala"))
                     .flex_shrink_0()
                     .p(px(3.))
                     .rounded(theme::RADIUS_SM)
@@ -2471,8 +2543,7 @@ fn default_app_row(app: &rf_win::openwith::App, current: bool, ext: &str, view: 
 }
 
 fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::link(h_flex().id(id), label)
         .gap_1p5()
         .items_center()
         .flex_shrink_0()
@@ -2520,8 +2591,7 @@ fn check_row(
         None => (Some(p.accent), Some(L::Minus)),
         Some(false) => (None, None),
     };
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on == Some(true))
         .gap_3()
         .py(px(7.))
         .items_center()
@@ -2612,8 +2682,7 @@ impl Render for PropsView {
         let show_tabs = pages.len() > 1;
         let tab_btn = |pg: Page, label: &'static str| {
             let on = pg == self.page;
-            div()
-                .id(label)
+            rf_ui::a11y::tab(div().id(label), label, on)
                 .flex_1()
                 .h(px(32.))
                 .px_2()
@@ -2672,8 +2741,7 @@ impl Render for PropsView {
         };
 
         let button = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
+            rf_ui::a11y::button(div().id(id), label)
                 .min_w(px(88.))
                 .h(px(32.))
                 .px_4()
@@ -2773,6 +2841,32 @@ mod tests {
         assert_eq!(unbreakable("3,53 MB (3.699.550 bayt)"), "3,53 MB (3.699.550 bayt)");
         assert_eq!(unbreakable(&breakable("a\u{200B}b.txt")), "a\u{200B}b.txt");
         assert_eq!(unbreakable(r"C:\a\ b"), r"C:\a\ b");
+    }
+
+    #[test]
+    fn a_rename_may_change_only_the_case_and_never_replaces_another_item() {
+        let dir = std::env::temp_dir().join(format!("rf-props-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        std::fs::write(dir.join("ÖZET.txt"), "one").unwrap();
+        // "ÖZET" to "özet" was refused as a name another item has: only the case of A to Z was looked at
+        for (from, to) in [("ÖZET.txt", "özet.txt"), ("özet.txt", "Özet.TXT")] {
+            assert!(!super::name_taken(&dir.join(from), &dir.join(to)), "{from} to {to}");
+            super::rename_item(&dir.join(from), &dir.join(to)).unwrap();
+            assert_eq!(names(), [to]);
+        }
+        std::fs::write(dir.join("b.txt"), "two").unwrap();
+        assert!(super::name_taken(&dir.join("b.txt"), &dir.join("Özet.TXT")));
+        assert_eq!(super::rename_item(&dir.join("b.txt"), &dir.join("Özet.TXT")).unwrap_err(), crate::t!("Bu adla bir öğe zaten var"));
+        // where the case makes two names (most Linux disks), "B.txt" is another file and was replaced without a word
+        std::fs::write(dir.join("B.txt"), "three").unwrap();
+        if names().len() == 3 {
+            assert!(super::rename_item(&dir.join("b.txt"), &dir.join("B.txt")).is_err());
+            assert_eq!(std::fs::read_to_string(dir.join("B.txt")).unwrap(), "three");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("Özet.TXT")).unwrap(), "one");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

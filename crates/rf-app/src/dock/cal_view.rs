@@ -231,6 +231,8 @@ pub struct CalView {
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
     /// hover waited for the next tick of the seconds (up to a second or two) before it showed.
     hot_day: Option<usize>,
+    /// A part of a wheel notch not used yet (a touchpad turns in small parts).
+    wheel_rest: f32,
 }
 
 impl CalView {
@@ -244,6 +246,7 @@ impl CalView {
             anim: None,
             focus: cx.focus_handle(),
             hot_day: None,
+            wheel_rest: 0.0,
             stops: RefCell::new(HashMap::new()),
             model: CalModel::new(calendar::today()),
             first_dow: 0,
@@ -294,7 +297,7 @@ impl CalView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::CALENDAR, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -316,6 +319,7 @@ impl CalView {
         self._watch = None;
         self._tick = None;
         self.hot_day = None;
+        self.wheel_rest = 0.0;
         cx.notify();
     }
 
@@ -392,12 +396,25 @@ impl CalView {
 
     // ------------------------------------------------------------------ drawing the parts
 
+    /// The wheel over the days turns the months, as it does in Windows' own calendar: down is later, a notch is a month.
+    fn wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+        };
+        let notches = rf_win::appvolume::take_notches(&mut self.wheel_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        cx.stop_propagation();
+        if notches != 0 && self.model.can_step(-notches) {
+            self.model.step_month(-notches);
+            cx.notify();
+        }
+    }
+
     fn render_nav(&self, look: &Look, labels: &calendar::LocalizedLabels, cx: &mut Context<Self>) -> AnyElement {
         let (prev_ok, next_ok) = (self.model.can_step(-1), self.model.can_step(1));
         let (prev_focus, title_focus, next_focus) = (self.stop("cal-prev", 0, cx), self.stop("cal-title", 0, cx), self.stop("cal-next", 0, cx));
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
-        let title = div()
-            .id("cal-title")
+        let title = rf_ui::a11y::button(div().id("cal-title"), t!("Bugüne dön"))
             .flex_1()
             .min_w_0()
             .h(px(NAV_H - 4.0))
@@ -485,8 +502,7 @@ impl CalView {
                 let idx = r * 7 + c;
                 let is_hot = self.hot_day == Some(idx);
                 line = line.child(
-                    div()
-                        .id(("cal-day", r * 7 + c))
+                    rf_ui::a11y::option(div().id(("cal-day", r * 7 + c)), date.day.to_string(), date == self.model.chosen)
                         .flex_1()
                         .min_w_0()
                         .h(px(CELL_H))
@@ -597,8 +613,7 @@ impl CalView {
         let focus = self.stop("cal-settings", 0, cx);
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
         let secondary = look.pal.text_secondary().hsla();
-        h_flex()
-            .id("cal-settings")
+        rf_ui::a11y::link(h_flex().id("cal-settings"), t!("Tarih ve saat ayarları"))
             .h(px(LINK_H))
             .flex_shrink_0()
             .px(px(10.))
@@ -650,8 +665,7 @@ impl Render for CalView {
             .opacity(frame.opacity)
             .mt(px(frame.drop_px))
             .child(div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
-            .child(self.render_nav(&look, labels, cx))
-            .child(self.render_grid(&look, labels, cx))
+            .child(v_flex().id("cal-month").flex_shrink_0().gap(px(GAP)).on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.wheel(ev, cx))).child(self.render_nav(&look, labels, cx)).child(self.render_grid(&look, labels, cx)))
             .children(self.render_agenda(&look, window))
             .child(
                 div()

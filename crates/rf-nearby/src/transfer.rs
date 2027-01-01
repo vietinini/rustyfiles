@@ -56,7 +56,9 @@ fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<
         items.push(Item { path: rel, link: Some(target), mtime, ..Default::default() });
         sources.push(None);
     } else if meta.is_dir() {
-        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().collect();
+        // (the Mac keeps a folder's own icon in a file named "Icon" and a carriage return, which the other side refuses with everything
+        // else in the offer. The picture is in the file's resource fork, which is not sent, so nothing is lost: issue #8544)
+        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().filter(|e| e.file_name() != "Icon\r").collect();
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(Item { path: rel.clone(), dir: true, mtime, ..Default::default() });
@@ -152,10 +154,10 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     for (index, (item, source)) in items.iter().zip(&sources).enumerate() {
         let Some(source) = source.clone() else { continue };
         let offset = answer.resume.get(index).copied().unwrap_or(0).min(item.size);
-        let (conn, sem, done) = (conn.clone(), sem.clone(), done.clone());
+        let (conn, sem, done, size) = (conn.clone(), sem.clone(), done.clone(), item.size);
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await?;
-            send_file(&conn, index as u32, &source, offset, &done).await
+            send_file(&conn, index as u32, &source, offset, size, &done).await
         }));
     }
     let mut hashes = vec![String::new(); items.len()];
@@ -183,7 +185,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file).
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file). The file is read and hashed on a thread
 /// of its own in big blocks, a few ahead of the network: reading it through the runtime a megabyte at a time cost a fifth of the speed.
-async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, done: &AtomicU64) -> anyhow::Result<String> {
+/// Only the first `size` bytes are sent, what the offer said: a log that grew since then ended the whole transfer.
+async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, size: u64, done: &AtomicU64) -> anyhow::Result<String> {
     let mut stream = conn.open_uni().await?;
     proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
@@ -204,6 +207,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
                 hasher.update(&buf[..n]);
             }
         }
+        let mut file = file.take(size - offset);
         loop {
             let mut buf = vec![0u8; BLOCK];
             let n = read_full(&mut file, &mut buf)?;
@@ -229,8 +233,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
 }
 
 /// Reads until `buf` is full or the file ends.
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read as _;
+fn read_full(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match file.read(&mut buf[n..])? {
@@ -478,13 +481,13 @@ async fn receive(
             }
             drop(tx);
             let hash = writer.await??;
-            anyhow::Ok((index, hash))
+            anyhow::Ok((index, (written, hash)))
         }));
     }
     let mut got_hashes = std::collections::HashMap::new();
     for t in tasks {
-        let (index, hash) = t.await??;
-        anyhow::ensure!(got_hashes.insert(index, hash).is_none(), "duplicate file index {index}");
+        let (index, received) = t.await??;
+        anyhow::ensure!(got_hashes.insert(index, received).is_none(), "duplicate file index {index}");
     }
     ticker.store(true, Ordering::Relaxed);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
@@ -501,11 +504,13 @@ async fn receive(
             continue;
         }
         let want = &hashes[index];
-        let Some(got) = got_hashes.get(&index) else {
+        let Some((written, got)) = got_hashes.get(&index) else {
             failure = Some(format!("{} missing", item.path));
             continue;
         };
-        if got != want {
+        // If the file shrank while the offer was open, both sides have the same shorter bytes.
+        // Count the part already here, too, before giving the file its final name.
+        if *written != item.size || got != want {
             let _ = tokio::fs::remove_file(stage).await;
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
@@ -515,6 +520,10 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
+        // (what an earlier attempt left under names this offer does not have is no part of it, and half a file at worst: issue #8541)
+        let offered: std::collections::HashSet<String> = stages.iter().map(|s| folded(&s.to_string_lossy())).collect();
+        let folders: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t))).collect();
+        tokio::task::spawn_blocking(move || folders.iter().for_each(|f| drop_leftovers(f, &offered))).await?;
         let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
@@ -566,17 +575,26 @@ async fn receive(
 /// already taken there (by a finished file or folder, not by an unfinished `.ferrying`) gets " (2)", " (3)"... before its extension, and
 /// so does an item whose path differs from an earlier one only in letter case (they would be one file on NTFS and APFS).
 pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
-    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut renamed = std::collections::HashMap::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     items
         .iter()
         .map(|i| {
-            let parts: Vec<String> = proto::safe_parts(&i.path).unwrap_or_default().into_iter().map(proto::local_name).collect();
-            let top = parts.first().cloned().unwrap_or_default();
-            let top_new = renamed.entry(top.to_lowercase()).or_insert_with(|| free_name(dest, &top)).clone();
-            let mut p = dest.join(top_new);
+            let parts = proto::safe_parts(&i.path).unwrap_or_default();
+            let top = parts.first().copied().unwrap_or_default();
+            // With docs already on disk, docs and docs (2) in one offer could both become docs (2) (#6654).
+            // Reserve the folder as soon as its first child arrives, even if the offer lists only the children.
+            let key = (top.to_lowercase(), i.dir || parts.len() > 1);
+            let top_new = renamed.entry(key).or_insert_with(|| {
+                let name = free_name_if(dest, &proto::local_name(top), |p| !taken.contains(&p.to_string_lossy().to_lowercase()));
+                if parts.len() > 1 {
+                    taken.insert(dest.join(&name).to_string_lossy().to_lowercase());
+                }
+                name
+            });
+            let mut p = dest.join(top_new.as_str());
             for rest in parts.iter().skip(1) {
-                p.push(rest);
+                p.push(proto::local_name(rest));
             }
             if !taken.insert(p.to_string_lossy().to_lowercase()) {
                 // (an item whose path only differs in case from an earlier one: number its own name)
@@ -617,8 +635,15 @@ fn cut_name(name: &str, bytes: usize) -> &str {
 }
 
 fn free_name(dest: &Path, name: &str) -> String {
+    free_name_if(dest, name, |_| true)
+}
+
+fn free_name_if(dest: &Path, name: &str, available: impl Fn(&Path) -> bool) -> String {
     // (a link that leads nowhere has its name all the same, and the file that arrives would take its place)
-    let free = |name: &str| std::fs::symlink_metadata(dest.join(name)).is_err();
+    let free = |name: &str| {
+        let path = dest.join(name);
+        available(&path) && std::fs::symlink_metadata(path).is_err()
+    };
     if free(name) {
         return name.to_string();
     }
@@ -753,6 +778,29 @@ fn staging(dest: &Path, target: &Path) -> PathBuf {
     let mut p = dest.join(name);
     p.extend(parts);
     p
+}
+
+/// Deletes what is in the staging folder `dir` and not in `offered` ([`folded`] paths). Blocking.
+fn drop_leftovers(dir: &Path, offered: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir {
+            drop_leftovers(&path, offered);
+        }
+        if offered.contains(&folded(&path.to_string_lossy())) {
+            continue;
+        }
+        // (a folder is offered only when it is empty: one that holds an offered file is not empty and stays)
+        if is_dir {
+            let _ = std::fs::remove_dir(&path);
+        } else if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!("nearby: cannot delete {}, left by an earlier transfer: {e}", path.display());
+        }
+    }
 }
 
 /// The top-level item `target` belongs to (itself, for a top-level file).
@@ -1028,6 +1076,24 @@ mod tests {
     }
 
     #[test]
+    fn two_folders_stay_separate_when_their_first_name_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        let mut items = ["docs/a", "docs (2)/b", "docs/sub/c", "docs (2)/sub/d"]
+            .map(|path| Item { path: path.into(), ..Default::default() });
+        for _ in 0..2 {
+            let paths = targets(dir.path(), &items);
+            let tops = paths.iter().map(|p| top_of(dir.path(), p)).collect::<Vec<_>>();
+            assert_ne!(tops[0], dir.path().join("docs"));
+            assert_ne!(tops[1], dir.path().join("docs"));
+            assert_ne!(tops[0], tops[1]);
+            assert_eq!(tops[0], tops[2]);
+            assert_eq!(tops[1], tops[3]);
+            items.reverse();
+        }
+    }
+
+    #[test]
     fn taken_names_get_a_number_and_folders_keep_their_inside() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
@@ -1057,6 +1123,22 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["project/a.txt"]);
         assert_eq!(sources, [Some(folder.join("a.txt"))]);
         assert!(collect(&[folder.join("s")]).is_err(), "nothing to send");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_an_icon_of_its_own_on_the_mac_can_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(folder.join("only an icon")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"x").unwrap();
+        for with_icon in [&folder, &folder.join("only an icon")] {
+            std::fs::write(with_icon.join("Icon\r"), b"").unwrap();
+        }
+        let (items, sources) = collect(&[folder.clone()]).unwrap();
+        assert!(items.iter().all(|i| proto::safe_parts(&i.path).is_some()), "the other side refuses an offer with such a name: {items:?}");
+        assert_eq!(items.iter().map(|i| (i.path.as_str(), i.dir)).collect::<Vec<_>>(), [("project/a.txt", false), ("project/only an icon", true)]);
+        assert_eq!(sources, [Some(folder.join("a.txt")), None]);
     }
 
     #[test]

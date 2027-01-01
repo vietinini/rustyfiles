@@ -19,7 +19,7 @@
 //! was not read to its end (the source failed, the user cancelled) is removed, not left half written. One item that cannot be
 //! read does not stop the others: the result says how many failed and why the first did.
 //!
-//! THREAD. [`paste_clipboard`] wants a thread of its own: it starts OLE there, asks for the clipboard's data object and reads. The
+//! THREAD. [`paste_clipboard_with`] wants a thread of its own: it starts OLE there, asks for the clipboard's data object and reads. The
 //! reads run in the SOURCE program and take as long as its fetching takes.
 //!
 //! A STRUCTURED STORAGE (`TYMED_ISTORAGE`) is written too: Outlook hands a mail it drags out as one, and Explorer saves it as the
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
 use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STATFLAG_NONAME, STATSTG, STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE, STGMEDIUM, STREAM_SEEK_SET,
@@ -43,7 +43,7 @@ use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterC
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability};
-use windows::core::{Interface, w};
+use windows::core::{HRESULT, Interface, w};
 
 // ------------------------------------------------------------------ pure: the list, the names, the plan
 
@@ -174,8 +174,7 @@ pub struct Planned {
     pub replace: bool,
 }
 
-fn free_name(name: &str, folder: bool, dest: &Path, taken: &dyn Fn(&Path) -> bool, used: &HashSet<String>) -> String {
-    let free = |n: &str| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n));
+fn free_name(name: &str, folder: bool, free: impl Fn(&str) -> bool) -> String {
     if free(name) {
         return name.to_string();
     }
@@ -202,15 +201,36 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     let (mut out, mut tops) = (Vec::new(), Vec::new());
     // (an item that another one is under can only be a folder, whatever its attributes say: issue 5524's list is "PasteFile\x7f" and
     // a file in it)
+    let mut reserved = HashSet::new();
+    let mut written = HashSet::new();
     let parents: HashSet<String> = items
         .iter()
         .filter_map(|i| safe_rel(&i.name))
+        .inspect(|rel| {
+            if clash == Clash::Replace {
+                reserved.insert(rel.to_string_lossy().to_lowercase());
+            }
+        })
         .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
         .collect();
     for (index, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
-        let is_dir = item.is_dir || parents.contains(&rel.to_string_lossy().to_lowercase());
+        let key = rel.to_string_lossy().to_lowercase();
+        let is_dir = item.is_dir || parents.contains(&key);
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        // Replace applies to the file on disk, never to another attachment of this paste (as in issue 2190).
+        // Number just the leaf, leaving the folder together and the source's own numbered names free for their files.
+        let mut replace = clash == Clash::Replace;
+        if replace && !is_dir && !written.insert(key) {
+            let leaf = parts.last_mut().expect("safe_rel returned a name");
+            *leaf = free_name(leaf, false, |name| {
+                let candidate = rel.with_file_name(name);
+                let key = candidate.to_string_lossy().to_lowercase();
+                !reserved.contains(&key) && !parents.contains(&key) && !taken(&dest.join(candidate))
+            });
+            reserved.insert(rel.with_file_name(&*leaf).to_string_lossy().to_lowercase());
+            replace = false;
+        }
         let first = parts[0].clone();
         let folder = is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
@@ -219,7 +239,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
-                _ => Some(free_name(&first, folder, dest, taken, &used)),
+                _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
             };
             if folder {
                 folders.insert(first.to_lowercase(), name.clone());
@@ -239,7 +259,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             is_dir,
             size: item.size,
             modified: item.modified,
-            replace: clash == Clash::Replace,
+            replace,
         });
     }
     (out, tops)
@@ -435,6 +455,7 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
 
 /// [`write_all`] with what to do about names that are there already.
 pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
+    crate::fileops::refuse_look_alike(dest)?;
     let (_, contents) = formats();
     let items = listed_result(data)?;
     let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
@@ -523,7 +544,7 @@ fn part_path(path: &Path) -> PathBuf {
 }
 
 /// The top-level names of the clipboard's virtual files that are already in `dest` (what to ask about before a paste). Same thread
-/// rules as [`paste_clipboard`].
+/// rules as [`paste_clipboard_with`].
 pub fn clipboard_clashes(dest: &Path) -> anyhow::Result<Vec<String>> {
     struct Ole(bool);
     impl Drop for Ole {
@@ -537,12 +558,6 @@ pub fn clipboard_clashes(dest: &Path) -> anyhow::Result<Vec<String>> {
     let data = unsafe { OleGetClipboard() }.context("the clipboard's data object")?;
     let items = listed(&data).unwrap_or_default();
     Ok(clashes(&items, dest, &|p| p.symlink_metadata().is_ok()))
-}
-
-/// Pastes the clipboard's virtual files under `dest`. On a thread of the caller's that is an STA or has no COM yet (see the module
-/// docs); it blocks while the source fetches.
-pub fn paste_clipboard(dest: &Path, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
-    paste_clipboard_with(dest, Clash::KeepBoth, progress, cancel)
 }
 
 /// Size of each chunk read from a virtual `IStream` (256 KiB gives responsive progress and keeps channel buffering small).
@@ -605,6 +620,11 @@ fn take_chunk_buf(free_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 }
 
 /// Reads one virtual file item from `data` and streams its bytes to `tx`, stopping early if `stop` is set or `tx` disconnects.
+///
+/// WHY A SECOND WAY (issue 7131: files copied in a Sunlogin remote desktop did not paste, the first read failed with STG_E_REVERTED;
+/// File Explorer pastes them): when a source fails before its first byte, it is asked once more with the two things done differently
+/// that may upset it. Its stream is not put back to the start, and a source that can work the asynchronous way is told that the
+/// operation begins and ends. A source that gives its file the first time never sees any of this.
 fn stream_item(
     data: &IDataObject,
     contents: u16,
@@ -613,14 +633,46 @@ fn stream_item(
     free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
+    let mut sent = false;
+    let Err(first) = stream_once(data, contents, p, tx, free_rx, stop, true, &mut sent) else { return Ok(()) };
+    if sent || stop.load(Ordering::Acquire) {
+        return Err(first);
+    }
+    // SAFETY: COM calls on the clipboard's live data object
+    let later = data.cast::<IDataObjectAsyncCapability>().ok().filter(|l| unsafe { l.StartOperation(None) }.is_ok());
+    let second = stream_once(data, contents, p, tx, free_rx, stop, false, &mut sent);
+    if let Some(l) = &later {
+        let result = HRESULT(if second.is_ok() { 0 } else { E_FAIL.0 });
+        let _ = unsafe { l.EndOperation(result, None, DROPEFFECT_COPY.0) };
+    }
+    let told = match &second {
+        Ok(()) => "read the second way".to_string(),
+        Err(e) => format!("and the second way: {e:#}"),
+    };
+    log::warn!("paste from another program: {first:#}; {told} (asynchronous source: {})", later.is_some());
+    second.map_err(|_| first)
+}
+
+/// One try of [`stream_item`]. `rewind`: the stream is put to its start first. `sent` is set at the first bytes handed on.
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
+    data: &IDataObject,
+    contents: u16,
+    p: &Planned,
+    tx: &std::sync::mpsc::SyncSender<StreamEvent>,
+    free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    rewind: bool,
+    sent: &mut bool,
+) -> anyhow::Result<()> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32)
         .context("the source did not hand the file over")?;
     if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: the medium says its union holds a stream
         let stream: IStream = unsafe { (*medium.0.u.pstm).clone() }.context("the source handed over no stream")?;
         // (some sources hand the stream over at its END, having just written it)
-        unsafe {
-            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+        if rewind {
+            let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
         }
         loop {
             if stop.load(Ordering::Acquire) {
@@ -635,6 +687,7 @@ fn stream_item(
                 return Ok(());
             }
             buf.truncate(got as usize);
+            *sent = true;
             if tx.send(StreamEvent::Chunk(buf)).is_err() {
                 return Ok(());
             }
@@ -745,6 +798,7 @@ fn paste_from_sta_source<F>(
 where
     F: FnOnce() -> anyhow::Result<IDataObject> + Send + 'static,
 {
+    crate::fileops::refuse_look_alike(dest)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<StreamEvent>(STREAM_QUEUE);
     let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(STREAM_QUEUE + 1);
     let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -920,7 +974,8 @@ where
     Ok(out)
 }
 
-/// [`paste_clipboard`] with what to do about names that are there already.
+/// Pastes the clipboard's virtual files under `dest`; `clash`: what to do about names that are there already. On a thread of the
+/// caller's that is an STA or has no COM yet (see the module docs); it blocks while the source fetches.
 pub fn paste_clipboard_with(dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
     paste_from_sta_source(dest, clash, progress, cancel, || {
         unsafe { OleGetClipboard() }.context("the clipboard's data object")
@@ -1214,7 +1269,7 @@ mod tests {
     use windows::Win32::System::Com::{IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM_0, STREAM_SEEK_END};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
     use windows::Win32::UI::Shell::{IDataObjectAsyncCapability_Impl, SHCreateMemStream};
-    use windows::core::{BOOL, HRESULT, Ref, implement};
+    use windows::core::{BOOL, Ref, implement};
 
     /// (name, size told, a folder, time told)
     type Told<'a> = (&'a str, Option<u64>, bool, Option<u64>);
@@ -1366,7 +1421,7 @@ mod tests {
         assert_eq!(rel("NUL").as_deref(), Some("_NUL"));
         assert_eq!(rel("con.txt").as_deref(), Some("_con.txt"));
         assert_eq!(rel(r"x\COM1").as_deref(), Some(r"x\_COM1"));
-        assert_eq!(rel("COM0").as_deref(), Some("COM0"));
+        assert_eq!(rel("COM0").as_deref(), Some("_COM0"));
         assert_eq!(rel("console.txt").as_deref(), Some("console.txt"));
         // nothing usable
         for none in ["", ".", r"\", "...", "  ", r".\."] {
@@ -1607,6 +1662,37 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_file_keeps_both_attachments_of_that_name() {
+        let dir = std::env::temp_dir().join(format!("rf-vfiles-attachments-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), b"old").unwrap();
+        std::fs::write(dir.join("REPORT (2).TXT"), b"other").unwrap();
+        std::fs::create_dir(dir.join("Notes")).unwrap();
+        std::fs::write(dir.join(r"Notes\report.txt"), b"old").unwrap();
+        let told: [Told; 6] = [
+            ("report.txt", Some(3), false, None),
+            ("REPORT.TXT", Some(3), false, None),
+            ("report (3).txt", Some(3), false, None),
+            (r"report (4).txt\child", Some(3), false, None),
+            (r"Notes\report.txt", Some(3), false, None),
+            (r"notes\report.txt", Some(3), false, None),
+        ];
+        let files = [b"one", b"two", b"tri", b"sub", b"abc", b"def"].map(|bytes| Some(bytes.to_vec()));
+        let data = source(&told, files.into(), true);
+        let got = write_all_with(&data, &dir, Clash::Replace, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.failed, 0, "{:?}", got.first_error);
+        assert_eq!(got.arrived, ["report.txt", "REPORT (5).TXT", "report (3).txt", "report (4).txt", "Notes"].map(|n| dir.join(n)));
+        assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("REPORT (2).TXT")).unwrap(), b"other");
+        assert_eq!(std::fs::read(dir.join("REPORT (5).TXT")).unwrap(), b"two");
+        assert_eq!(std::fs::read(dir.join("report (3).txt")).unwrap(), b"tri");
+        assert_eq!(std::fs::read(dir.join(r"report (4).txt\child")).unwrap(), b"sub");
+        assert_eq!(std::fs::read(dir.join(r"Notes\report.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(dir.join(r"Notes\report (2).txt")).unwrap(), b"def");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_replaced_file_gets_the_new_contents_and_no_part_file_is_left() {
         let dir = scratch("replace");
         std::fs::write(dir.join("test.txt"), b"old").unwrap();
@@ -1784,11 +1870,17 @@ mod tests {
         served_first: AtomicBool,
         stalled: std::sync::Arc<AtomicBool>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        /// A `Seek` ends the stream (issue 7131).
+        seek_ends_it: bool,
+        ended: AtomicBool,
     }
 
     #[allow(non_snake_case)]
     impl windows::Win32::System::Com::ISequentialStream_Impl for StallingStream_Impl {
         fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+            if self.ended.load(Ordering::Acquire) {
+                return windows::Win32::Foundation::STG_E_REVERTED;
+            }
             if !self.served_first.swap(true, Ordering::AcqRel) {
                 let n = self.first_chunk.len().min(cb as usize);
                 unsafe {
@@ -1818,6 +1910,7 @@ mod tests {
     #[allow(non_snake_case)]
     impl windows::Win32::System::Com::IStream_Impl for StallingStream_Impl {
         fn Seek(&self, _: i64, _: windows::Win32::System::Com::STREAM_SEEK, plibnewposition: *mut u64) -> windows::core::Result<()> {
+            self.ended.store(self.seek_ends_it, Ordering::Release);
             if !plibnewposition.is_null() {
                 unsafe { *plibnewposition = 0 };
             }
@@ -1859,6 +1952,7 @@ mod tests {
         stall_chunk: Vec<u8>,
         stalled: std::sync::Arc<AtomicBool>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        seek_ends_it: bool,
     }
 
     #[allow(non_snake_case)]
@@ -1878,6 +1972,8 @@ mod tests {
                     served_first: AtomicBool::new(false),
                     stalled: self.stalled.clone(),
                     gate: self.gate.clone(),
+                    seek_ends_it: self.seek_ends_it,
+                    ended: AtomicBool::new(false),
                 }
                 .into();
                 return Ok(STGMEDIUM {
@@ -1921,6 +2017,32 @@ mod tests {
         }
     }
 
+    /// Issue 7131: a source whose stream ends when it is put back to its start still pastes, by the second way.
+    #[test]
+    fn a_source_that_fails_before_its_first_byte_is_asked_a_second_way() {
+        let dir = scratch("second-way");
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &AtomicBool::new(false), move || {
+            let told: [Told; 2] = [("remote.txt", Some(5), false, None), ("plain.txt", Some(5), false, None)];
+            let src: IDataObject = StallingSource {
+                formats: formats(),
+                group: group(&told),
+                ready_files: vec![None, Some(b"plain".to_vec())],
+                stall_index: 0,
+                stall_chunk: b"hello".to_vec(),
+                stalled: Default::default(),
+                gate: std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+                seek_ends_it: true,
+            }
+            .into();
+            Ok(src)
+        })
+        .unwrap();
+        assert_eq!((got.failed, got.first_error), (0, None));
+        assert_eq!(std::fs::read(dir.join("remote.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(dir.join("plain.txt")).unwrap(), b"plain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue #4795: cancelling a virtual clipboard paste while `IStream::Read` is permanently blocked must return
     /// promptly, close the destination file handle, delete the partial file, and keep already-finished files intact.
     #[test]
@@ -1956,6 +2078,7 @@ mod tests {
                 stall_chunk: vec![0x5Au8; 16 * 1024],
                 stalled: stalled_src,
                 gate: gate_src,
+                seek_ends_it: false,
             }
             .into();
             Ok(src)
@@ -2017,6 +2140,7 @@ mod tests {
                 stall_chunk: vec![0xAAu8; 8 * 1024],
                 stalled: stalled_src,
                 gate: gate_src,
+                seek_ends_it: false,
             }
             .into();
             Ok(src)
